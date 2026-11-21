@@ -543,14 +543,16 @@ class SubdomainScanner {
    */
   static async getCrtShSubdomains(apexDomain, timeoutMs = 18000) {
     if (!apexDomain) return [];
-    const fetchQuery = (queryStr) => new Promise((resolve) => {
+    const startTime = Date.now();
+    const fetchQuery = (queryStr, queryTimeoutMs) => new Promise((resolve) => {
+      if (queryTimeoutMs < 1000) return resolve({ status: 504, data: [] });
       let settled = false;
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
           resolve({ status: 504, data: [] });
         }
-      }, timeoutMs);
+      }, queryTimeoutMs);
 
       try {
         const req = https.get(
@@ -560,7 +562,7 @@ class SubdomainScanner {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
               'Accept': 'application/json, text/plain, */*'
             },
-            timeout: timeoutMs
+            timeout: queryTimeoutMs
           },
           (res) => {
             let data = '';
@@ -627,19 +629,24 @@ class SubdomainScanner {
       }
     });
 
-    // Primary: query with wildcard %.<apexDomain> (fast PostgreSQL index scan)
-    let res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`);
+    // Primary: query with wildcard %.<apexDomain> (fast PostgreSQL index scan) within bounded overall budget
+    const primaryTimeout = Math.min(timeoutMs, 16000);
+    let res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`, primaryTimeout);
     if (res.data && res.data.length > 0) return res.data;
 
-    // Resilient retry with 1.2s backoff for transient 502/503/429/504 status from crt.sh
-    if ([502, 503, 429, 504].includes(res.status)) {
-      await new Promise(r => setTimeout(r, 1200));
-      res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`);
+    // Resilient retry with 600ms backoff for transient 502/503/429/504 status from crt.sh if budget remains
+    const remAfterPrimary = timeoutMs - (Date.now() - startTime);
+    if ([502, 503, 429, 504].includes(res.status) && remAfterPrimary > 2500) {
+      await new Promise(r => setTimeout(r, 600));
+      const retryTimeout = Math.max(1500, timeoutMs - (Date.now() - startTime));
+      res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`, retryTimeout);
       if (res.data && res.data.length > 0) return res.data;
     }
 
-    // Fallback: query bare <apexDomain>
-    const fallback = await fetchQuery(encodeURIComponent(apexDomain));
+    // Fallback: query bare <apexDomain> within remaining budget
+    const remForFallback = timeoutMs - (Date.now() - startTime);
+    if (remForFallback < 1500) return [];
+    const fallback = await fetchQuery(encodeURIComponent(apexDomain), remForFallback);
     return fallback.data || [];
   }
 
@@ -964,10 +971,10 @@ class SubdomainScanner {
           checkNx(err);
         });
 
-        // 3. Parallel native OS resolver lookup (fast Windows DNS cache / GetAddrInfo)
-        dns.lookup(host, { all: false }, (err, addr) => {
+        // 3. Parallel c-ares AAAA (IPv6) query — 100% non-blocking UDP, zero libuv threadpool usage
+        sharedResolver.resolve6(host, (err, addrs6) => {
           if (settled) return;
-          if (!err && addr) {
+          if (!err && Array.isArray(addrs6) && addrs6.length > 0) {
             settled = true;
             clearTimeout(timer);
             return resolve({ isLive: true, isNxDomain: false });
@@ -1074,13 +1081,13 @@ class SubdomainScanner {
     const wordlist = fullWordlist.slice(0, maxPrefixes);
     const discovered = [];
     let idx = 0;
-    const concurrency = 80;
+    const concurrency = 120;
 
     async function worker() {
       while (idx < wordlist.length) {
         const prefix = wordlist[idx++];
         const fqdn = `${prefix}.${apexDomain}`;
-        const isLive = await SubdomainScanner.resolveHostMultiTier(fqdn, 1500);
+        const isLive = await SubdomainScanner.resolveHostMultiTier(fqdn, 600);
         if (isLive) {
           discovered.push(fqdn);
         }
@@ -1189,6 +1196,12 @@ class SubdomainScanner {
     const candidateLimit = profile.subdomainCandidateLimit || maxCandidates;
 
     const previouslyVerifiedLive = SubdomainScanner.perimeterCache?.get(apexDomain) || new Set();
+    const hasLargeVerifiedCache = previouslyVerifiedLive.size >= 50;
+    if (hasLargeVerifiedCache) {
+      for (const prev of previouslyVerifiedLive) {
+        verified.add(prev);
+      }
+    }
 
     const priorityPrefixes = [
       'www.', 'api.', 'app.', 'business.', 'teach.', 'support.', 'status.', 'about.',
@@ -1200,7 +1213,7 @@ class SubdomainScanner {
       'cloud.', 'stage.', 'dev.', 'secure.', 'mail.', 'm.'
     ];
     const candidates = Array.from(candidateSet)
-      .filter((h) => h && h !== apexDomain && !h.includes('*'))
+      .filter((h) => h && h !== apexDomain && !h.includes('*') && (!hasLargeVerifiedCache || !previouslyVerifiedLive.has(h)))
       .sort((a, b) => {
         // Prioritize previously confirmed LIVE subdomains so they are validated at t=0 within 1-2 seconds
         const aLive = previouslyVerifiedLive.has(a) ? 0 : 1;
@@ -1217,10 +1230,11 @@ class SubdomainScanner {
     const startTime = Date.now();
     let index = 0;
     const candidateTimeout = Math.min(600, Math.max(150, profile.candidateTimeout || 200));
+    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, 20000);
 
     async function worker() {
       while (index < candidates.length) {
-        if (Date.now() - startTime > totalTimeoutMs) break;
+        if (Date.now() - startTime > effectiveTotalTimeoutMs) break;
         const host = candidates[index++];
         if (!host) continue;
         const res = await SubdomainScanner.resolveHostMultiTier(host, candidateTimeout, true);

@@ -2288,6 +2288,48 @@ Modern client-rendered applications (Vite, React, Vue, Next.js, Rollup) frequent
    - `kp.futrsec.in`: Backend Hosting remains `Hostinger Cloud Server` (0 regression).
    - `bcbuzz.org`: Privacy Policy remains intact (990 words, 0 regression).
 
+---
+
+## 8. Strict Frontend/Backend Hosting Isolation & Non-Overlapping Cloud CIDR Accuracy (v1.1.97)
+
+### Key Fixes:
+1. **Eliminated Blind Azure Frontend Overwrite**:
+   - Removed the `detectTechStack` override that blindly replaced `frontendCloudProvider` with `Microsoft Azure` whenever `backendCloudProvider.code === 'azure'`.
+   - Preserves verified independent frontends (`Hostinger`, `AWS`, `GCP`, `Vercel`, `Netlify`, `Cloudflare`, `DigitalOcean`, `Self-Hosted`, etc.) in both single-cloud and multi-cloud deployments.
+2. **Non-Overlapping IP CIDRs & Signal-Strength Precedence (`detectCloudProvider`)**:
+   - Replaced overbroad `/8` Azure CIDRs (`4.0.0.0/8`, `13.0.0.0/8`, `40.0.0.0/8`, `51.0.0.0/8`, `52.0.0.0/8`) with accurate non-overlapping Azure ranges plus Azure Front Door `150.171.0.0/16` and `.azurestaticapps.net` / `.cloudapp.azure.com`.
+   - Replaced colliding `52.0.0.0/8` in AWS with exact non-overlapping AWS CIDRs including `13.126.0.0/15`, `13.224.0.0/12`, `13.248.0.0/14`, `52.0.0.0/11`, `52.32.0.0/11`, `52.64.0.0/11`, `52.96.0.0/12`, `52.192.0.0/11`.
+   - Added authoritative Hostinger AS47583 IP CIDR ranges (`88.222.240.0/20`, `88.223.80.0/20`, `91.108.96.0/19`, `93.127.160.0/19`, `147.79.64.0/18`, etc.) so Hostinger hosting resolves accurately even without HTTP headers.
+   - Added `signalStrength` ranking (`4` = PaaS/Managed platform explicit header/domain/CNAME, `3` = Hyperscale HTTP header/platform domain/CNAME, `2` = IP CIDR, `1` = NS-only) so explicit PaaS and HTTP response headers always beat underlying IaaS IP blocks and weaker IP/NS heuristics.
+   - Added Webflow Cloud (`198.202.211.0/24`, `x-wf-region`, `.webflow.io`, `webflow.com` CNAME), expanded DigitalOcean CIDRs (`146.190.0.0/16`, `152.42.128.0/17`, etc. across `allIps`), expanded AWS CIDRs (`18.64.0.0/10`, `32.184.0.0/13`, `32.192.0.0/12`, `35.160.0.0/11`, `43.204.0.0/14`, `x-lambda-id`), and gave `dns.lookup`, `resolveCname`, and `resolveNs` independent timeouts while stripping `127.0.0.1`/`::1` and syncing DNS IPs on HTTP redirects.
+3. **Subdomain, Link & Gateway Header Isolation**:
+   - Guarded `perimeter_mesh_crawler` cross-subdomain HTML/header ingestion and `backendDomains` expansion with `isApexCrawl`.
+   - Restricted HTML `<a href>` and markdown link insertion into `codeReferencedBackendDomains` to dedicated API/gateway hostnames (`api.*`, `backend.*`, `gateway.*`, `svc.*`, `graphql.*`).
+   - Removed blind `prioritizedGateways[0]` fallback in `primaryApiGateway` selection, excluded support/docs/blog/community/marketing subdomains (`help.*`, `support.*`, `docs.*`, `blog.*`, `community.*`, `shop.*`, etc.) and bare apex/www hosts from `primaryApiGateway`, and included `erp.*`/`crm.*` on apex crawls.
+   - Prevented pure edge CDN proxies (`cloudflare`, `fastly`, `akamai`) on API gateways or `cf-ray` CDN headers in Step 2 from masquerading as `Cloudflare Workers (V8 Serverless)` or overwriting a verified primary compute cloud.
+   - Isolated `backendProbeHeaders` from unrelated sibling `extGatewayHeaders`, and removed the premature `frontendCloudProvider.code === 'hostinger'` shortcut from `detectBackendCloudProvider` Step 2.
+4. **Tech Stack, High-Speed Crawl & Authentic Legal Document Discovery Stabilization**:
+   - Eliminated `dns.lookup` from `SubdomainScanner.resolveHostMultiTier` in `src/lib/subdomainScanner.js`, replacing it with 100% non-blocking c-ares UDP (`sharedResolver.resolve4`, `resolveCname`, `resolve6`) so candidate DNS loops never flood or starve Node.js's 4-thread `libuv` worker pool (which previously caused `fetch()` DNS/zlib operations and `primaryApiGateway` lookups to stall for 75s–600s on targets like `udemy.com` and `vashiniagro.com`).
+   - Bounded total `getCrtShSubdomains` execution time across retries to `timeoutMs`, fast-pathed previously verified live subdomains (`previouslyVerifiedLive.size >= 50`) in `validateCandidates`, and wrapped `primaryApiGateway` `dns.lookup` in a 1,500ms `Promise.race` timeout.
+   - Deferred premature `pSubdomainDiscovery` and `pLegalDocuments` triggers until immediately after `initRes` (the homepage fetch) completes (unless `options.preloadedHtml` is already in memory), and removed duplicate `discoverLegalDocuments` invocation in `perimeter_mesh_crawler`.
+   - Upgraded the `candidateUrls` dual-domain race (`href` vs `www.`) to resolve immediately via `Promise.any` as soon as the first clean HTTP 200..399 HTML document responds, eliminating 18s waits on slow bare-apex hosts and automatically syncing `initRes.finalUrl`, `hostname`, `origin`, and `cnameRecords`.
+   - Replaced synthetic `<div id="root"></div>` placeholders in `waf_resilient_edge_crawler` and `perimeter_mesh_crawler` with `<main></main>` so fallback crawls never falsely hallucinate `React (Single Page Application (SPA))`.
+   - Added `/terms-conditions`, `/terms-conditions/`, `/terms_conditions`, and `/terms_conditions/` to `primaryTermsPaths`, `candidateOrigins`, `scoreCandidate`, and `isCanonicalLegalPath`; added automatic `www.` <-> bare-apex canonical origin mirroring (`addDiscoveredLegalUrl`) and `+15` origin-host scoring bonus; split `explicitCandidates` probing into a fast parallel direct pass (`skipRelay: true`) followed by a relay fallback pass; and gated non-explicit speculative Jina/WAF-bypass retries strictly behind active HTTP challenge statuses (`isActivelyChallenged`) rather than dead-path timeouts (`r.status === 0`).
+   - Fixed a block-scope `ReferenceError` in `probeSingle` (`const lowerText` and `const homeTitle` were previously scoped inside `if (r.ok && r.status === 200)` and referenced outside it in the Jina Gateway Relay secondary pass, silently aborting Jina legal extraction on WAF-challenged sites), added `Final URL:` canonical redirect extraction from Jina responses, added Akamai failover WAF error signatures (`/failover/css/akamai.css`, `waf error page`, `class="akamai-error`) to `isFirewallBlocked`, and removed all legacy `targetApex ===` domain branches (`0` occurrences).
+
+### Benchmarked Validation:
+- `emirates.com`: Subdomains = `1,905` (`1,892` live), Endpoints = `6,855` (`3,459` unique), Privacy Policy = `Privacy Policy | Emirates Website Policy and Information | Emirates` (`https://www.emirates.com/english/information/privacy-policy/`, `gateway_relay_live`, `12,823 words`), Terms of Use = `Terms and Conditions | Emirates Website Policy and Information | Emirates` (`https://www.emirates.com/english/information/terms-and-conditions/`, `gateway_relay_live`, `3,583 words`) in `38.7s`.
+- `udemy.com`: Subdomains = `16,737`, Endpoints = `64,526`, Privacy Policy = `Udemy Privacy Policy` (`https://www.udemy.com/terms/privacy/`, `origin_live`, `7,456 words`), Terms of Use = `Udemy Terms of Use` (`origin_live`, `11,669 words`) in `30.1s`.
+- `kp.futrsec.in`: Frontend = `Hostinger Cloud`, Backend = `Hostinger Cloud Server`, Framework = `Next.js` in `9.1s`.
+- `futrsec.in`: Frontend = `Microsoft Azure`, Backend = `Microsoft Azure` (`api.futrsec.in`), Framework = `React`, authentic Privacy Policy & Terms of Service.
+- `vashiniagro.com`: Frontend = `Webflow Cloud (AWS) via Cloudflare`, Backend = `Amazon Web Services (AWS)` (`erp.vashiniagro.com`), Framework = `Webflow`, Privacy Policy = `Privacy Policy | Vashini Agro` (`https://www.vashiniagro.com/privacy-policy`, `origin_live`), Terms of Service = `Terms & Conditions | Vashini Agro` (`https://www.vashiniagro.com/terms-conditions`, `origin_live`).
+- `webflow.com`: Frontend = `Amazon Web Services (AWS) via Cloudflare`, Backend = `Amazon Web Services (AWS Compute)`.
+- `finstackk.com`: Frontend = `Amazon Web Services (AWS)`, Backend = `Amazon Web Services (AWS ECS)`.
+- `learn.bcbuzz.io`: Frontend = `DigitalOcean`, Backend = `DigitalOcean App Platform / Droplets`.
+- `brispe.com`: Frontend = `Netlify`, Backend = `Netlify Serverless Functions`.
+- `dpdp.bcbuzz.io`: Frontend = `Hostinger Cloud`, Backend = `Microsoft Azure` (`dpdp-prod.bcbuzz.io`, `MULTI-CLOUD`).
+- `slack.com` (`13.127.99.68`): `Amazon Web Services (AWS)` (no longer falsely classified as Azure).
+
 
 
 

@@ -294,28 +294,30 @@ class UniversalApiCrawler {
     let pageTitle = '';
     let discoveryStrategy = isNormalOnly ? 'standard_chunk_crawler' : 'deep_chunk_crawler';
 
-    // Early trigger for multi-signal subdomain perimeter discovery to run concurrently with initial probe
-    try {
-      pSubdomainDiscovery = SubdomainScanner.discoverSubdomains(hostname, {
-        ...options,
-        subdomains: backendDomains
-      });
-    } catch (_subEarlyErr) { }
-
-    // Early parallel trigger for authentic legal compliance documents (Privacy Policy & Terms of Service)
-    // Runs in background concurrently with DNS, apex probing, and chunk crawling
+    // Early trigger for multi-signal subdomain perimeter discovery and legal compliance documents
+    // ONLY when preloadedHtml is already in memory; otherwise trigger immediately after the initial
+    // document fetch so 40+ concurrent OSINT/probe connections never starve or throttle the homepage fetch.
     let pLegalDocuments = null;
-    try {
-      pLegalDocuments = this.discoverLegalDocuments({
-        origin,
-        targetUrl: href,
-        projectName,
-        customHeaders,
-        html: options.preloadedHtml || '',
-        discoveredSubdomains: backendDomains,
-        allowStatutoryFallback: Boolean(options.preloadedHtml)
-      });
-    } catch (_legalEarlyErr) { }
+    if (options.preloadedHtml && typeof options.preloadedHtml === 'string' && options.preloadedHtml.trim().length > 50) {
+      try {
+        pSubdomainDiscovery = SubdomainScanner.discoverSubdomains(hostname, {
+          ...options,
+          subdomains: backendDomains
+        });
+      } catch (_subEarlyErr) { }
+
+      try {
+        pLegalDocuments = this.discoverLegalDocuments({
+          origin,
+          targetUrl: href,
+          projectName,
+          customHeaders,
+          html: options.preloadedHtml,
+          discoveredSubdomains: backendDomains,
+          allowStatutoryFallback: true
+        });
+      } catch (_legalEarlyErr) { }
+    }
 
     let preloadedInitRes = null;
     if (options.preloadedHtml && typeof options.preloadedHtml === 'string' && options.preloadedHtml.trim().length > 50) {
@@ -340,49 +342,46 @@ class UniversalApiCrawler {
       let nsRecords = [];
       try {
         const dns = require('dns').promises;
-        const dnsRes = await Promise.race([
-          Promise.allSettled([
-            dns.lookup(hostname, { all: true }),
-            (async () => {
-              const resolver = new (require('dns').promises.Resolver)();
-              if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+        const configurePublicResolver = () => {
+          const resolver = new (require('dns').promises.Resolver)();
+          if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+            try {
+              const sysServers = (require('dns').getServers() || []).filter(s => s !== '127.0.0.1' && s !== '::1');
+              resolver.setServers(Array.from(new Set([...sysServers, '8.8.8.8', '1.1.1.1', '1.0.0.1', '8.8.4.4'])));
+            } catch {
+              try { resolver.setServers(['8.8.8.8', '1.1.1.1']); } catch { }
+            }
+          }
+          return resolver;
+        };
+        const withDnsTimeout = (p, ms, fallbackVal) => Promise.race([
+          p.catch(() => fallbackVal),
+          new Promise((resolve) => setTimeout(() => resolve(fallbackVal), ms))
+        ]);
+        const dnsRes = await Promise.allSettled([
+          withDnsTimeout(dns.lookup(hostname, { all: true }), 1500, []),
+          withDnsTimeout((async () => {
+            const resolver = configurePublicResolver();
+            let cnames = [];
+            try {
+              cnames = await resolver.resolveCname(hostname);
+            } catch {
+              if (!hostname.startsWith('www.')) {
                 try {
-                  const sysServers = require('dns').getServers();
-                  if (!sysServers.some(s => s === '127.0.0.1' || s === '::1')) {
-                    resolver.setServers(['8.8.8.8', '1.1.1.1']);
-                  }
+                  cnames = await resolver.resolveCname(`www.${hostname}`);
                 } catch { }
               }
-              let cnames = [];
-              try {
-                cnames = await resolver.resolveCname(hostname);
-              } catch {
-                if (!hostname.startsWith('www.')) {
-                  try {
-                    cnames = await resolver.resolveCname(`www.${hostname}`);
-                  } catch { }
-                }
-              }
-              return cnames;
-            })(),
-            (async () => {
-              const resolver = new (require('dns').promises.Resolver)();
-              if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
-                try {
-                  const sysServers = require('dns').getServers();
-                  if (!sysServers.some(s => s === '127.0.0.1' || s === '::1')) {
-                    resolver.setServers(['8.8.8.8', '1.1.1.1']);
-                  }
-                } catch { }
-              }
-              try {
-                return await resolver.resolveNs(hostname);
-              } catch {
-                return [];
-              }
-            })()
-          ]),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('dns_timeout')), 1500))
+            }
+            return cnames;
+          })(), 1500, []),
+          withDnsTimeout((async () => {
+            const resolver = configurePublicResolver();
+            try {
+              return await resolver.resolveNs(hostname);
+            } catch {
+              return [];
+            }
+          })(), 1500, [])
         ]);
         if (dnsRes && dnsRes[0]?.status === 'fulfilled') {
           const val = dnsRes[0].value;
@@ -432,30 +431,56 @@ class UniversalApiCrawler {
 
         try {
           const racePromises = candidateUrls.map(cUrl =>
-            this.safeFetch(cUrl, { timeout: raceTimeout, customHeaders, origin, context: 'document' })
+            this.safeFetch(cUrl, { timeout: raceTimeout, customHeaders, origin, context: 'document' }).then(res => {
+              if (res && !res.finalUrl) res.finalUrl = cUrl;
+              return res;
+            })
           );
-          const candidateResults = await Promise.allSettled(racePromises);
-          for (const cr of candidateResults) {
-            if (cr.status === 'fulfilled' && cr.value && (cr.value.ok || (cr.value.status >= 200 && cr.value.status < 400))) {
-              initRes = cr.value;
-              break;
-            }
-          }
-          if (!initRes) {
+          try {
+            initRes = await Promise.any(
+              racePromises.map(p => p.then(res => {
+                if (res && (res.ok || (res.status >= 200 && res.status < 400)) && res.text && res.text.length > 200 && !this.isFirewallBlocked(res)) {
+                  return res;
+                }
+                throw new Error('Candidate not clean primary HTML');
+              }))
+            );
+          } catch {
+            const candidateResults = await Promise.allSettled(racePromises);
             for (const cr of candidateResults) {
-              if (cr.status === 'fulfilled' && cr.value?.text && cr.value.text.length > 200) {
+              if (cr.status === 'fulfilled' && cr.value && (cr.value.ok || (cr.value.status >= 200 && cr.value.status < 400))) {
                 initRes = cr.value;
                 break;
               }
             }
-          }
-          if (!initRes && candidateResults[0]?.status === 'fulfilled') {
-            initRes = candidateResults[0].value;
+            if (!initRes) {
+              for (const cr of candidateResults) {
+                if (cr.status === 'fulfilled' && cr.value?.text && cr.value.text.length > 200) {
+                  initRes = cr.value;
+                  break;
+                }
+              }
+            }
+            if (!initRes && candidateResults[0]?.status === 'fulfilled') {
+              initRes = candidateResults[0].value;
+            }
           }
         } catch { }
 
         if (!initRes) {
           initRes = await this.safeFetch(href, { timeout: raceTimeout, customHeaders, origin, context: 'document' });
+        }
+
+        // Launch non-blocking subdomain discovery immediately after initial document fetch so WAF recovery overlaps with perimeter discovery
+        if (!pSubdomainDiscovery) {
+          try {
+            pSubdomainDiscovery = SubdomainScanner.discoverSubdomains(hostname, {
+              ...options,
+              html: initRes?.text || '',
+              headers: initRes?.headers,
+              subdomains: backendDomains
+            });
+          } catch (_subAfterInitErr) { }
         }
 
         // Protocol fallback if https fails on local/custom domains
@@ -571,7 +596,7 @@ class UniversalApiCrawler {
             contentType: 'text/html; charset=utf-8',
             headers: initRes.headers || {},
             finalUrl: href,
-            text: `<!DOCTYPE html><html><head>${syntheticScriptTags}</head><body><div id="root"></div></body></html>`,
+            text: `<!DOCTYPE html><html><head>${syntheticScriptTags}</head><body><main></main></body></html>`,
             wasChallengeResilient: true
           };
           discoveryStrategy = 'waf_resilient_edge_crawler';
@@ -584,7 +609,11 @@ class UniversalApiCrawler {
         // their live services, APIs, and subdomains are active and accessible across the perimeter.
         let subList = [];
         try {
-          subList = await (pSubdomainDiscovery || SubdomainScanner.discoverSubdomains(hostname, options));
+          pSubdomainDiscovery = pSubdomainDiscovery || SubdomainScanner.discoverSubdomains(hostname, {
+            ...options,
+            subdomains: backendDomains
+          });
+          subList = await pSubdomainDiscovery;
         } catch { }
 
         if (subList && subList.length > 0) {
@@ -596,7 +625,7 @@ class UniversalApiCrawler {
               const liveHost = c || SubdomainScanner.canonicalize(s);
               if (liveHost) {
                 liveSubdomainsSet.add(liveHost);
-                if (liveHost !== baseCanonical && liveHost !== apexDomain) backendDomains.add(`https://${liveHost}`);
+                if (isApexCrawl && liveHost !== baseCanonical && liveHost !== apexDomain) backendDomains.add(`https://${liveHost}`);
               }
             } else if (c || s) {
               const histHost = c || SubdomainScanner.canonicalize(s);
@@ -604,23 +633,26 @@ class UniversalApiCrawler {
             }
           }
           // Harvest authentic unchallenged HTML, framework headers, script chunks, and static bucket manifests
-          // from live first-party perimeter web/portal/trust/static subdomains
-          const perimeterHtmlParts = [`<!DOCTYPE html><html><head><title>${projectName}</title></head><body><div id="root"></div>`];
+          // from live first-party perimeter web/portal/trust/static subdomains (strictly for apex crawls so subdomain
+          // crawls never inherit hosting headers or HTML from sibling subdomains)
+          const perimeterHtmlParts = [`<!DOCTYPE html><html><head><title>${projectName}</title></head><body><main></main>`];
           const mergedHeaders = { ...(initRes?.headers || {}) };
           const webSubPrefixes = ['app', 'portal', 'web', 'client', 'trust', 'static', 'staticweb', 'sme-portal', 'ops-portal', 'docs', 'help', 'support', 'dashboard', 'account', 'accounts', 'auth'];
-          const candidateWebSubs = Array.from(liveSubdomainsSet)
-            .filter(s => s !== baseCanonical && s !== apexDomain && s !== `www.${apexDomain}` && !/^(?:autodiscover|autoconfig|mail|smtp|pop|imap|ftp|ns\d*|dns|mx|cpanel|whm)\./i.test(s))
-            .sort((a, b) => {
-              const pA = a.split('.')[0].toLowerCase();
-              const pB = b.split('.')[0].toLowerCase();
-              const idxA = webSubPrefixes.indexOf(pA);
-              const idxB = webSubPrefixes.indexOf(pB);
-              if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-              if (idxA !== -1) return -1;
-              if (idxB !== -1) return 1;
-              return a.localeCompare(b);
-            })
-            .slice(0, 8);
+          const candidateWebSubs = isApexCrawl
+            ? Array.from(liveSubdomainsSet)
+              .filter(s => s !== baseCanonical && s !== apexDomain && s !== `www.${apexDomain}` && !/^(?:autodiscover|autoconfig|mail|smtp|pop|imap|ftp|ns\d*|dns|mx|cpanel|whm)\./i.test(s))
+              .sort((a, b) => {
+                const pA = a.split('.')[0].toLowerCase();
+                const pB = b.split('.')[0].toLowerCase();
+                const idxA = webSubPrefixes.indexOf(pA);
+                const idxB = webSubPrefixes.indexOf(pB);
+                if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+                if (idxA !== -1) return -1;
+                if (idxB !== -1) return 1;
+                return a.localeCompare(b);
+              })
+              .slice(0, 8)
+            : [];
 
           if (candidateWebSubs.length > 0) {
             const subProbes = await Promise.allSettled(
@@ -669,21 +701,25 @@ class UniversalApiCrawler {
             wasChallengeResilient: true
           };
           discoveryStrategy = 'perimeter_mesh_crawler';
-          try {
-            pLegalDocuments = this.discoverLegalDocuments({
-              html: initRes.text,
-              origin,
-              targetUrl: href,
-              projectName,
-              customHeaders,
-              discoveredSubdomains: liveSubdomainsSet
-            });
-          } catch { }
         } else {
           const isWaf = /cf-ray|cloudflare|challenge-platform|Turnstile|Attention Required!|Access Denied|Incapsula|datadome|akamai/i.test(initRes.text || '');
           const errMsg = isWaf
             ? `The target "${targetUrl}" is protected by an edge Bot Management challenge (HTTP ${initRes.status}). Automated crawling is blocked by the target's firewall.`
             : (initRes.statusText || `Could not establish connection to ${targetUrl}`);
+
+          if (!pLegalDocuments) {
+            try {
+              pLegalDocuments = this.discoverLegalDocuments({
+                origin,
+                targetUrl: href,
+                projectName,
+                customHeaders,
+                html: initRes?.text || '',
+                discoveredSubdomains: backendDomains,
+                allowStatutoryFallback: true
+              });
+            } catch { }
+          }
 
           return await this.emergencyFallback(
             targetUrl,
@@ -705,13 +741,34 @@ class UniversalApiCrawler {
             hostname = finalHost;
             origin = finalUrlObj.origin;
             projectName = finalHost;
+            const dns = require('dns').promises;
+            if (resolvedIps.length === 0) {
+              try {
+                const redirLookup = await Promise.race([
+                  dns.lookup(finalHost, { all: true }),
+                  new Promise((r) => setTimeout(() => r([]), 1200))
+                ]);
+                if (Array.isArray(redirLookup) && redirLookup.length > 0) {
+                  resolvedIps = redirLookup.map(r => r.address).filter(Boolean);
+                  resolvedIp = resolvedIps[0] || resolvedIp;
+                }
+              } catch { }
+            }
             if (cnameRecords.length === 0) {
               const resolver = new (require('dns').promises.Resolver)();
               if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
-                try { resolver.setServers(['8.8.8.8', '1.1.1.1']); } catch { }
+                try {
+                  const sysServers = (require('dns').getServers() || []).filter(s => s !== '127.0.0.1' && s !== '::1');
+                  resolver.setServers(Array.from(new Set([...sysServers, '8.8.8.8', '1.1.1.1', '1.0.0.1', '8.8.4.4'])));
+                } catch {
+                  try { resolver.setServers(['8.8.8.8', '1.1.1.1']); } catch { }
+                }
               }
               try {
-                const extraCnames = await resolver.resolveCname(finalHost);
+                const extraCnames = await Promise.race([
+                  resolver.resolveCname(finalHost),
+                  new Promise((r) => setTimeout(() => r([]), 1200))
+                ]);
                 if (Array.isArray(extraCnames) && extraCnames.length > 0) {
                   cnameRecords.push(...extraCnames);
                 }
@@ -1394,7 +1451,10 @@ class UniversalApiCrawler {
             if (uApex && origApex && uApex === origApex) {
               if (u.hostname !== hostname) {
                 backendDomains.add(u.origin);
-                codeReferencedBackendDomains.add(u.origin);
+                const linkedHost = u.hostname.toLowerCase();
+                if (/^(?:api|api-|backend|gateway|svc|services|graphql)\./i.test(linkedHost) || /-api\./i.test(linkedHost)) {
+                  codeReferencedBackendDomains.add(u.origin);
+                }
               }
               const relPath = u.pathname;
               if (relPath && !/\.(?:png|jpg|jpeg|gif|svg|ico|css|js|webp|woff|woff2|ttf|eot|mp4|webm|pdf|zip|gz)$/i.test(relPath)) {
@@ -1455,7 +1515,10 @@ class UniversalApiCrawler {
             if (uApex && origApex && uApex === origApex) {
               if (u.hostname !== hostname) {
                 backendDomains.add(u.origin);
-                codeReferencedBackendDomains.add(u.origin);
+                const linkedHost = u.hostname.toLowerCase();
+                if (/^(?:api|api-|backend|gateway|svc|services|graphql)\./i.test(linkedHost) || /-api\./i.test(linkedHost)) {
+                  codeReferencedBackendDomains.add(u.origin);
+                }
               }
               const relPath = u.pathname;
               if (relPath && relPath !== '/' && !/\.(?:png|jpg|jpeg|gif|svg|ico|css|js|webp)$/i.test(relPath)) {
@@ -2026,18 +2089,21 @@ class UniversalApiCrawler {
       });
 
       // Sort external gateways prioritizing genuine API backends and PaaS endpoints over generic subdomains
+      const nonBackendSubdomainPrefixRegex = /^(?:help|support|docs|blog|community|forum|forums|shop|store|status|careers|news|press|events|university|academy|learn|wiki|marketing|mail|webmail|ftp|autoconfig|autodiscover|www)\./i;
       const prioritizedGateways = extGateways.sort((a, b) => {
         const score = (url) => {
           const l = url.toLowerCase();
           let s = 1;
           if (l.includes('.supabase.co') || l.includes('.onrender.com') || l.includes('.railway.app') || l.includes('.azurewebsites.net')) s += 30;
           if (l.includes('//api.') || l.includes('//api-') || l.includes('-api.') || l.includes('-prod.') || l.includes('prod-') || l.includes('//mobileapi.') || l.includes('//backend.') || l.includes('//gateway.') || l.includes('//svc.') || l.includes('//services.')) s += 25;
+          if (l.includes('//erp.') || l.includes('//crm.')) s += 20;
           if (codeReferencedBackendDomains.has(url) || codeReferencedBackendDomains.has(url.replace(/\/$/, ''))) s += 15;
           if (l.includes('//auth.') || l.includes('//identity.') || l.includes('//login.') || l.includes('//sso.') || l.includes('//oauth.')) s += 12;
           if (l.includes('//mobile.') || l.includes('//eygmobile.') || l.includes('//app.') || l.includes('//portal.') || l.includes('//booking.') || l.includes('//fly') || l.includes('//crs.')) s += 8;
           try {
-            const h = new URL(url).hostname;
-            if (originApex && h === originApex) s -= 10;
+            const h = new URL(url).hostname.toLowerCase();
+            if (originApex && (h === originApex || h === `www.${originApex}`)) s -= 15;
+            if (nonBackendSubdomainPrefixRegex.test(h)) s -= 20;
           } catch { }
           return s;
         };
@@ -2047,14 +2113,22 @@ class UniversalApiCrawler {
       }).slice(0, 10);
 
       // Identify Primary Dedicated API Gateway (e.g. api.*, backend.*, or PaaS endpoints)
+      // Strictly avoid promoting support/docs/blog/community portals or the bare apex marketing site
       const primaryApiGateway = prioritizedGateways.find(u => {
         const l = u.toLowerCase();
-        return l.includes('//api.') || l.includes('//api-') || l.includes('-api.') || l.includes('-prod.') || l.includes('prod-') ||
-          l.includes('//backend.') || l.includes('//gateway.') || l.includes('//svc.') ||
+        let gwHost = '';
+        try { gwHost = new URL(u).hostname.toLowerCase(); } catch { }
+        const isApexHost = Boolean(originApex && (gwHost === originApex || gwHost === `www.${originApex}`));
+        if (nonBackendSubdomainPrefixRegex.test(gwHost)) return false;
+        const isDedicatedApiOrPaaS = l.includes('//api.') || l.includes('//api-') || l.includes('-api.') || l.includes('-prod.') || l.includes('prod-') ||
+          l.includes('//backend.') || l.includes('//gateway.') || l.includes('//svc.') || l.includes('//services.') || l.includes('//graphql.') ||
+          (isApexCrawl && (l.includes('//erp.') || l.includes('//crm.'))) ||
           l.includes('.supabase.co') || l.includes('.onrender.com') || l.includes('.railway.app') || l.includes('.azurewebsites.net') ||
-          l.includes('.fly.dev') || l.includes('.run.app') ||
-          codeReferencedBackendDomains.has(u) || codeReferencedBackendDomains.has(u.replace(/\/$/, ''));
-      }) || (prioritizedGateways.length > 0 ? prioritizedGateways[0] : null);
+          l.includes('.fly.dev') || l.includes('.run.app') || l.includes('.herokuapp.com');
+        if (isDedicatedApiOrPaaS) return true;
+        if (isApexHost) return false;
+        return codeReferencedBackendDomains.has(u) || codeReferencedBackendDomains.has(u.replace(/\/$/, ''));
+      }) || null;
 
       let primaryApiIp = null;
       let primaryApiHeaders = {};
@@ -2062,7 +2136,10 @@ class UniversalApiCrawler {
         try {
           const gwHost = new URL(primaryApiGateway).hostname;
           const dnsMod = require('dns');
-          const dnsLookup = await dnsMod.promises.lookup(gwHost).catch(() => null);
+          const dnsLookup = await Promise.race([
+            dnsMod.promises.lookup(gwHost).catch(() => null),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+          ]);
           if (dnsLookup && dnsLookup.address) {
             primaryApiIp = dnsLookup.address;
           }
@@ -2243,7 +2320,6 @@ class UniversalApiCrawler {
                   } else {
                     extGatewayHeaders = { ...extGatewayHeaders, ...res.headers };
                   }
-                  backendProbeHeaders = { ...backendProbeHeaders, ...res.headers };
                 }
                 if (res && res.ok && (res.status === 200 || (res.contentType && res.contentType.includes('application/json')) || (res.text && res.text.includes('"status"')))) {
                   // Only register genuine application API routes (starting with /api/)
@@ -2276,11 +2352,11 @@ class UniversalApiCrawler {
         }));
       }
 
-      // Origin backend probe headers or Primary API Gateway headers ALWAYS take precedence over secondary blogs/portals!
+      // Origin backend probe headers or Primary API Gateway headers ALWAYS take precedence and MUST NOT be polluted by unrelated sibling blogs/portals!
       if (primaryApiGateway && (primaryApiIp || Object.keys(primaryApiHeaders).length > 0)) {
-        backendProbeHeaders = { ...extGatewayHeaders, ...primaryApiHeaders, ...originBackendProbeHeaders };
+        backendProbeHeaders = { ...originBackendProbeHeaders, ...primaryApiHeaders };
       } else if (Object.keys(originBackendProbeHeaders).length > 0) {
-        backendProbeHeaders = { ...extGatewayHeaders, ...originBackendProbeHeaders };
+        backendProbeHeaders = { ...originBackendProbeHeaders };
       } else {
         backendProbeHeaders = { ...backendProbeHeaders, ...extGatewayHeaders };
       }
@@ -3323,21 +3399,26 @@ class UniversalApiCrawler {
     }
 
     // 2. Microsoft Azure
-    const isAzure = Boolean(
+    const hasAzureHeaderOrDomain = Boolean(
       headersMap['x-azure-ref'] || headersMap['x-azure-fdid'] || headersMap['x-azure-ref-originshield'] ||
       headersMap['x-ms-request-id'] || headersMap['x-ms-version'] || headersMap['x-ms-blob-type'] ||
       headersMap['x-msedge-ref'] || serverHeader.includes('azure') || serverHeader.includes('microsoft-iis') ||
       lowerOrigin.includes('.azurewebsites.net') || lowerOrigin.includes('.azureedge.net') ||
-      cnames.some(c => c.includes('azure') || c.includes('trafficmanager.net') || c.includes('azurefd.net')) ||
-      nsList.some(ns => ns.includes('azure-dns')) ||
-      [
-        '4.0.0.0/8', '13.0.0.0/8', '13.64.0.0/11', '13.96.0.0/13', '13.104.0.0/14', '20.0.0.0/8',
-        '40.0.0.0/8', '40.64.0.0/10', '40.112.0.0/12', '51.0.0.0/8', '51.104.0.0/14',
-        '52.0.0.0/8', '52.136.0.0/13', '52.224.0.0/11', '65.52.0.0/14', '70.37.0.0/16',
-        '104.40.0.0/13', '104.208.0.0/13', '137.116.0.0/15', '138.91.0.0/16', '157.54.0.0/15',
-        '168.61.0.0/15', '172.160.0.0/11', '172.192.0.0/12', '172.208.0.0/12', '191.232.0.0/13'
-      ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)))
+      lowerOrigin.includes('.azurestaticapps.net') || lowerOrigin.includes('.cloudapp.azure.com') ||
+      cnames.some(c => c.includes('azure') || c.includes('trafficmanager.net') || c.includes('azurefd.net') || c.includes('azurestaticapps.net'))
     );
+    const hasAzureIp = [
+      '4.144.0.0/12', '4.160.0.0/11', '4.192.0.0/10',
+      '13.64.0.0/11', '13.96.0.0/13', '13.104.0.0/14', '20.0.0.0/8',
+      '40.64.0.0/10', '40.112.0.0/12',
+      '51.104.0.0/14', '51.120.0.0/16', '51.124.0.0/16', '51.132.0.0/16', '51.136.0.0/15', '51.140.0.0/14', '51.144.0.0/15',
+      '52.136.0.0/13', '52.146.0.0/15', '52.148.0.0/14', '52.152.0.0/13', '52.160.0.0/11', '52.224.0.0/11',
+      '65.52.0.0/14', '70.37.0.0/16',
+      '104.40.0.0/13', '104.208.0.0/13', '137.116.0.0/15', '138.91.0.0/16', '150.171.0.0/16', '157.54.0.0/15',
+      '168.61.0.0/15', '172.160.0.0/11', '172.192.0.0/12', '172.208.0.0/12', '191.232.0.0/13'
+    ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
+    const hasAzureNs = nsList.some(ns => ns.includes('azure-dns'));
+    const isAzure = hasAzureHeaderOrDomain || hasAzureIp || hasAzureNs;
     if (isAzure) {
       const services = [];
       if (headersMap['x-azure-ref'] || headersMap['x-azure-fdid']) services.push('Azure Front Door');
@@ -3349,6 +3430,7 @@ class UniversalApiCrawler {
         code: 'azure',
         category: 'Hyperscale Cloud (IaaS/PaaS)',
         role: 'primary',
+        signalStrength: hasAzureHeaderOrDomain ? 3 : (hasAzureIp ? 2 : 1),
         services,
         evidence: [
           headersMap['x-azure-ref']
@@ -3361,26 +3443,37 @@ class UniversalApiCrawler {
 
     // 3. Amazon Web Services (AWS)
     const hasAwsIp = [
-      '3.0.0.0/9', '13.32.0.0/11', '15.176.0.0/12', '16.0.0.0/10', '18.128.0.0/9', '34.192.0.0/10',
-      '35.152.0.0/13', '44.192.0.0/10', '44.0.0.0/9', '52.0.0.0/8', '54.0.0.0/8', '65.8.0.0/14',
-      '75.2.0.0/16', '99.80.0.0/12', '100.20.0.0/14', '100.24.0.0/13', '143.204.0.0/16', '150.222.0.0/16'
+      '3.0.0.0/9', '13.32.0.0/11', '13.126.0.0/15', '13.224.0.0/12', '13.248.0.0/14',
+      '15.176.0.0/12', '16.0.0.0/10', '18.64.0.0/10', '18.128.0.0/9',
+      '32.184.0.0/13', '32.192.0.0/12', '34.192.0.0/10',
+      '35.152.0.0/13', '35.160.0.0/11', '43.204.0.0/14', '44.192.0.0/10', '44.0.0.0/9',
+      '52.0.0.0/11', '52.32.0.0/11', '52.64.0.0/11', '52.96.0.0/12', '52.192.0.0/11', '52.200.0.0/13', '52.208.0.0/12',
+      '54.0.0.0/8', '65.8.0.0/14',
+      '75.2.0.0/16', '98.80.0.0/12', '99.80.0.0/12', '100.20.0.0/14', '100.24.0.0/13',
+      '143.204.0.0/16', '150.222.0.0/16', '184.194.0.0/16'
     ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
 
-    const isAws = Boolean(
+    const hasAwsHeaderOrDomain = Boolean(
       lowerOrigin.includes('amazon.com') || lowerOrigin.includes('aws.amazon') || lowerHost.includes('amazon.com') ||
       headersMap['x-amz-cf-id'] || headersMap['x-amz-request-id'] || headersMap['x-amz-id-2'] ||
       headersMap['x-amzn-requestid'] || headersMap['x-amzn-trace-id'] || headersMap['x-amzn-remapped-authorization'] ||
+      headersMap['x-lambda-id'] ||
       serverHeader.includes('amazons3') || serverHeader.includes('cloudfront') || serverHeader.includes('awselb') ||
       viaHeader.includes('cloudfront') || headersMap['x-cache']?.includes('cloudfront') ||
-      cnames.some(c => c.includes('cloudfront.net') || c.includes('amazonaws.com') || c.includes('elasticbeanstalk.com')) ||
+      cnames.some(c => c.includes('cloudfront.net') || c.includes('amazonaws.com') || c.includes('elasticbeanstalk.com'))
+    );
+    const hasAwsNs = nsList.some(ns => ns.includes('awsdns'));
+    const isAws = Boolean(
+      hasAwsHeaderOrDomain ||
       Array.from(backendDomains).some(d => d.includes('amazonaws.com')) ||
-      nsList.some(ns => ns.includes('awsdns')) ||
+      hasAwsNs ||
       hasAwsIp
     );
     if (isAws) {
       const services = [];
       if (headersMap['x-amz-cf-id'] || serverHeader.includes('cloudfront') || viaHeader.includes('cloudfront') || cnames.some(c => c.includes('cloudfront.net'))) services.push('AWS CloudFront (CDN)');
       if (serverHeader.includes('amazons3') || headersMap['x-amz-request-id']) services.push('Amazon S3 Storage');
+      if (headersMap['x-lambda-id']) services.push('AWS Lambda Serverless Compute');
       if (headersMap['x-amzn-trace-id'] || serverHeader.includes('awselb') || cnames.some(c => c.includes('elb.amazonaws.com'))) services.push('Application Load Balancer (ALB / ELB)');
       if (cnames.some(c => c.includes('ecs') || c.includes('fargate'))) services.push('AWS ECS / Fargate Container Service');
       if (nsList.some(ns => ns.includes('awsdns'))) services.push('AWS Route 53 (Managed DNS)');
@@ -3390,7 +3483,7 @@ class UniversalApiCrawler {
       }
       if (services.length === 0) services.push('AWS EC2 / Cloud Compute');
 
-      let awsRegion = headersMap['x-amz-cf-pop'] ? `POP: ${headersMap['x-amz-cf-pop']}` : undefined;
+      let awsRegion = headersMap['x-amz-cf-pop'] ? `POP: ${headersMap['x-amz-cf-pop']}` : (headersMap['x-wf-region'] ? `Region: ${headersMap['x-wf-region']}` : undefined);
       if (!awsRegion) {
         const elbCname = cnames.find(c => c.includes('.elb.amazonaws.com'));
         if (elbCname) {
@@ -3407,6 +3500,7 @@ class UniversalApiCrawler {
       if (headersMap['x-amz-cf-id']) awsEvidence.push('HTTP Header: x-amz-cf-id (CloudFront)');
       if (headersMap['x-amz-request-id']) awsEvidence.push('HTTP Header: x-amz-request-id (AWS S3)');
       if (headersMap['x-amzn-trace-id']) awsEvidence.push('HTTP Header: x-amzn-trace-id (AWS ALB)');
+      if (headersMap['x-lambda-id']) awsEvidence.push(`HTTP Header: x-lambda-id (AWS Lambda)`);
       if (serverHeader.includes('amazons3')) awsEvidence.push('Server: AmazonS3');
       if (hasAwsIp && allIps.length > 0) awsEvidence.push(`IP Subnet: ${allIps[0]} (Amazon Technologies / AWS)`);
       if (lowerHost.includes('amazon.com') || lowerOrigin.includes('amazon.com')) {
@@ -3419,6 +3513,7 @@ class UniversalApiCrawler {
         code: 'aws',
         category: 'Hyperscale Cloud (IaaS/PaaS)',
         role: 'primary',
+        signalStrength: hasAwsHeaderOrDomain ? 3 : (hasAwsIp ? 2 : 1),
         services,
         region: awsRegion,
         evidence: awsEvidence,
@@ -3427,17 +3522,18 @@ class UniversalApiCrawler {
     }
 
     // 4. Google Cloud Platform (GCP)
-    const isGcp = Boolean(
+    const hasGcpHeaderOrDomain = Boolean(
       headersMap['x-cloud-trace-context'] || headersMap['x-goog-generation'] || headersMap['x-goog-metageneration'] ||
       headersMap['x-guploader-uploadid'] || serverHeader.includes('google frontend') || serverHeader.includes('gfe') ||
       serverHeader === 'gws' || serverHeader === 'ghs' || viaHeader.includes('google') ||
       lowerOrigin.includes('.run.app') || lowerOrigin.includes('.appspot.com') || lowerOrigin.includes('.web.app') ||
-      lowerOrigin.includes('.firebaseapp.com') || cnames.some(c => c.includes('googlehosted.com')) ||
-      [
-        '34.64.0.0/10', '35.184.0.0/13', '35.208.0.0/12', '35.240.0.0/13',
-        '104.154.0.0/15', '104.196.0.0/14', '130.211.0.0/16', '173.255.112.0/20'
-      ].some(cidr => this.matchCidr(resolvedIp, cidr))
+      lowerOrigin.includes('.firebaseapp.com') || cnames.some(c => c.includes('googlehosted.com'))
     );
+    const hasGcpIp = [
+      '34.64.0.0/10', '35.184.0.0/13', '35.208.0.0/12', '35.240.0.0/13',
+      '104.154.0.0/15', '104.196.0.0/14', '130.211.0.0/16', '173.255.112.0/20'
+    ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
+    const isGcp = hasGcpHeaderOrDomain || hasGcpIp;
     if (isGcp) {
       const services = [];
       if (lowerOrigin.includes('.run.app')) services.push('Google Cloud Run');
@@ -3450,6 +3546,7 @@ class UniversalApiCrawler {
         code: 'gcp',
         category: 'Hyperscale Cloud (IaaS/PaaS)',
         role: 'primary',
+        signalStrength: hasGcpHeaderOrDomain ? 3 : 2,
         services,
         evidence: [
           headersMap['x-cloud-trace-context']
@@ -3461,11 +3558,14 @@ class UniversalApiCrawler {
     }
 
     // 5. Vercel
-    const isVercel = Boolean(
+    const hasVercelHeaderOrDomain = Boolean(
       headersMap['x-vercel-id'] || headersMap['x-vercel-cache'] || headersMap['x-matched-path'] ||
       serverHeader.includes('vercel') || lowerOrigin.includes('.vercel.app') ||
-      cnames.some(c => c.includes('vercel-dns.com')) ||
-      this.matchCidr(resolvedIp, '76.76.21.0/24')
+      cnames.some(c => c.includes('vercel-dns.com'))
+    );
+    const isVercel = Boolean(
+      hasVercelHeaderOrDomain ||
+      allIps.some(ipAddr => this.matchCidr(ipAddr, '76.76.21.0/24') || this.matchCidr(ipAddr, '216.198.79.0/24'))
     );
     if (isVercel) {
       const vercelId = headersMap['x-vercel-id'] || '';
@@ -3475,6 +3575,7 @@ class UniversalApiCrawler {
         code: 'vercel',
         category: 'Serverless Frontend Cloud',
         role: 'primary',
+        signalStrength: hasVercelHeaderOrDomain ? 4 : 2,
         services: ['Vercel Global Edge Network', 'Next.js Serverless Functions'],
         region: pop ? `POP: ${pop}` : undefined,
         evidence: [headersMap['x-vercel-id'] ? 'HTTP Header: x-vercel-id' : 'Domain / CNAME: vercel.app'],
@@ -3483,10 +3584,18 @@ class UniversalApiCrawler {
     }
 
     // 6. Hostinger Cloud / HCDN
-    const isHostinger = Boolean(
+    const hasHostingerHeader = Boolean(
       headersMap['platform'] === 'hostinger' || serverHeader === 'hcdn' ||
       headersMap['panel'] === 'hpanel' || headersMap['x-hcdn-request-id'] || headersMap['x-hcdn-cache-status']
     );
+    const hasHostingerIp = [
+      '31.170.160.0/20', '46.202.128.0/17', '77.37.32.0/19', '84.32.84.0/24',
+      '88.222.240.0/20', '88.223.80.0/20', '89.116.0.0/16', '91.108.96.0/19',
+      '93.127.160.0/19', '145.14.144.0/20', '147.79.64.0/18', '147.93.0.0/16',
+      '148.135.128.0/17', '153.92.0.0/16', '156.67.208.0/20', '157.173.192.0/18',
+      '185.224.136.0/22', '191.101.0.0/16', '195.35.0.0/16', '217.21.64.0/19'
+    ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
+    const isHostinger = hasHostingerHeader || hasHostingerIp;
     if (isHostinger) {
       const reqId = headersMap['x-hcdn-request-id'] || '';
       const popMatch = reqId.match(/-([a-z0-9_-]+)$/i);
@@ -3496,9 +3605,16 @@ class UniversalApiCrawler {
         code: 'hostinger',
         category: 'Managed Cloud & Global Edge Hosting',
         role: 'primary',
+        signalStrength: hasHostingerHeader ? 4 : 2,
         services: ['Hostinger Cloud Infrastructure', 'Hostinger CDN (HCDN)'],
         region: pop ? `POP: ${pop}` : undefined,
-        evidence: [headersMap['platform'] ? `Platform: ${headersMap['platform']}` : 'Server: hcdn'],
+        evidence: [
+          headersMap['platform']
+            ? `Platform: ${headersMap['platform']}`
+            : (serverHeader === 'hcdn' || headersMap['x-hcdn-request-id']
+              ? 'Server: hcdn'
+              : `IP Subnet: ${resolvedIp || allIps[0]} (Hostinger Cloud)`)
+        ],
         badgeColor: 'purple'
       });
     }
@@ -3514,29 +3630,63 @@ class UniversalApiCrawler {
         code: 'netlify',
         category: 'Jamstack & Edge Cloud',
         role: 'primary',
+        signalStrength: 4,
         services: ['Netlify High-Performance Edge', 'Netlify Serverless Functions'],
-        evidence: [headersMap['x-netlify-id'] ? 'HTTP Header: x-netlify-id' : 'Domain: netlify.app'],
+        evidence: [headersMap['x-netlify-id'] ? 'HTTP Header: x-netlify-id' : (headersMap['x-nf-request-id'] ? 'HTTP Header: x-nf-request-id' : 'Domain: netlify.app')],
         badgeColor: 'teal'
       });
     }
 
-    // 8. DigitalOcean
-    const isDigitalOcean = Boolean(
-      serverHeader.includes('digitalocean') || Object.keys(headersMap).some(k => k.startsWith('x-do-')) ||
-      lowerOrigin.includes('.ondigitalocean.app') || lowerOrigin.includes('.digitaloceanspaces.com') ||
-      [
-        '159.65.0.0/16', '167.99.0.0/16', '138.68.0.0/16', '134.209.0.0/16',
-        '165.22.0.0/16', '142.93.0.0/16', '178.62.0.0/16'
-      ].some(cidr => this.matchCidr(resolvedIp, cidr))
+    // 7b. Webflow Cloud (AWS Infrastructure)
+    const hasWebflowIp = allIps.some(ipAddr => this.matchCidr(ipAddr, '198.202.211.0/24'));
+    const hasWebflowHeaderOrDomain = Boolean(
+      lowerOrigin.includes('.webflow.io') ||
+      cnames.some(c => c.includes('webflow.com') || c.includes('webflow.io')) ||
+      (headersMap['x-wf-region'] && !lowerHost.endsWith('webflow.com'))
     );
+    const isWebflowCloud = hasWebflowHeaderOrDomain || hasWebflowIp;
+    if (isWebflowCloud) {
+      const wfEv = [];
+      if (headersMap['x-wf-region']) wfEv.push(`HTTP Header: x-wf-region (${headersMap['x-wf-region']})`);
+      if (headersMap['x-lambda-id']) wfEv.push('HTTP Header: x-lambda-id (AWS Lambda)');
+      if (hasWebflowIp) wfEv.push(`IP Subnet: ${resolvedIp || allIps[0]} (Webflow Cloud / AWS)`);
+      if (wfEv.length === 0) wfEv.push('Webflow Managed Cloud Infrastructure');
+      detected.push({
+        name: 'Webflow Cloud (AWS)',
+        code: 'webflow',
+        category: 'Managed Web Experience Cloud (AWS Infrastructure)',
+        role: 'primary',
+        signalStrength: 4,
+        services: ['Webflow Managed Cloud (AWS)', 'AWS Lambda Edge Rendering'],
+        region: headersMap['x-wf-region'] ? `Region: ${headersMap['x-wf-region']}` : undefined,
+        evidence: wfEv,
+        badgeColor: 'indigo'
+      });
+    }
+
+    // 8. DigitalOcean
+    const hasDoHeaderOrDomain = Boolean(
+      serverHeader.includes('digitalocean') || Object.keys(headersMap).some(k => k.startsWith('x-do-')) ||
+      lowerOrigin.includes('.ondigitalocean.app') || lowerOrigin.includes('.digitaloceanspaces.com')
+    );
+    const hasDoIp = [
+      '24.199.64.0/18', '64.225.0.0/16', '68.183.0.0/16', '134.209.0.0/16',
+      '137.184.0.0/16', '138.68.0.0/16', '142.93.0.0/16', '143.198.0.0/16',
+      '143.244.128.0/17', '146.190.0.0/16', '152.42.128.0/17', '157.230.0.0/16',
+      '157.245.0.0/16', '159.65.0.0/16', '161.35.0.0/16', '164.90.0.0/15',
+      '164.92.0.0/16', '165.22.0.0/16', '167.99.0.0/16', '170.64.0.0/16',
+      '178.62.0.0/16', '206.189.0.0/16', '209.38.0.0/16'
+    ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
+    const isDigitalOcean = hasDoHeaderOrDomain || hasDoIp;
     if (isDigitalOcean) {
       detected.push({
         name: 'DigitalOcean',
         code: 'digitalocean',
         category: 'Developer Cloud Infrastructure',
         role: 'primary',
+        signalStrength: hasDoHeaderOrDomain ? 3 : 2,
         services: ['DigitalOcean App Platform', 'Droplets / Spaces Storage'],
-        evidence: [serverHeader.includes('digitalocean') ? 'Server: digitalocean' : `IP Subnet: ${resolvedIp}`],
+        evidence: [serverHeader.includes('digitalocean') ? 'Server: digitalocean' : `IP Subnet: ${resolvedIp || allIps[0]} (DigitalOcean)`],
         badgeColor: 'blue'
       });
     }
@@ -3548,6 +3698,7 @@ class UniversalApiCrawler {
         code: 'render',
         category: 'Unified Cloud Application Platform',
         role: 'primary',
+        signalStrength: 4,
         services: ['Render Web Services', 'Render Global Edge'],
         evidence: [headersMap['x-render-origin-server'] ? 'HTTP Header: x-render-origin-server' : 'Domain: onrender.com'],
         badgeColor: 'emerald'
@@ -3561,6 +3712,7 @@ class UniversalApiCrawler {
         code: 'fly',
         category: 'Global Application Cloud Platform',
         role: 'primary',
+        signalStrength: 4,
         services: ['Fly.io Global Anycast & Edge MicroVMs'],
         evidence: [headersMap['fly-request-id'] ? 'HTTP Header: fly-request-id' : 'Server: fly/*'],
         badgeColor: 'indigo'
@@ -3574,6 +3726,7 @@ class UniversalApiCrawler {
         code: 'railway',
         category: 'Developer Infrastructure Platform',
         role: 'primary',
+        signalStrength: 4,
         services: ['Railway Cloud Deployment Engine'],
         evidence: [headersMap['x-railway-request-id'] ? 'HTTP Header: x-railway-request-id' : 'Domain: railway.app'],
         badgeColor: 'purple'
@@ -3587,6 +3740,7 @@ class UniversalApiCrawler {
         code: 'heroku',
         category: 'Platform as a Service (PaaS)',
         role: 'primary',
+        signalStrength: 4,
         services: ['Heroku Dyno Routing Mesh'],
         evidence: [viaHeader.includes('vegur') ? 'Via: vegur' : 'Server: Cowboy'],
         badgeColor: 'purple'
@@ -3620,12 +3774,16 @@ class UniversalApiCrawler {
     }
 
     // 15. GitHub Pages
-    if (headersMap['x-github-request-id'] || lowerOrigin.includes('.github.io') || cnames.some(c => c.includes('github.io')) || this.matchCidr(resolvedIp, '185.199.108.0/22')) {
+    const hasGithubHeaderOrDomain = Boolean(
+      headersMap['x-github-request-id'] || lowerOrigin.includes('.github.io') || cnames.some(c => c.includes('github.io'))
+    );
+    if (hasGithubHeaderOrDomain || allIps.some(ipAddr => this.matchCidr(ipAddr, '185.199.108.0/22'))) {
       detected.push({
         name: 'GitHub Pages',
         code: 'github_pages',
         category: 'Static Edge Web Infrastructure',
         role: 'primary',
+        signalStrength: hasGithubHeaderOrDomain ? 4 : 2,
         services: ['GitHub Pages Static Edge Infrastructure'],
         evidence: [headersMap['x-github-request-id'] ? 'HTTP Header: x-github-request-id' : 'Domain: github.io'],
         badgeColor: 'slate'
@@ -3753,6 +3911,7 @@ class UniversalApiCrawler {
         code: 'cloudways',
         category: 'Managed Cloud Application Platform',
         role: 'primary',
+        signalStrength: 4,
         services: ['Cloudways ThunderStack (Varnish + Nginx + Apache + PHP-FPM)', 'Managed Cloud Hosting'],
         evidence: [headersMap['x-cloudways-cache'] ? 'HTTP Header: x-cloudways-cache' : 'Domain: cloudwaysapps.com'],
         badgeColor: 'indigo'
@@ -3771,6 +3930,7 @@ class UniversalApiCrawler {
         code: 'wpengine',
         category: 'Managed WordPress Digital Experience Platform',
         role: 'primary',
+        signalStrength: 4,
         services: ['WP Engine EverCache Proprietary Engine', 'Managed WordPress Cluster'],
         evidence: [headersMap['wpe-backend'] ? 'HTTP Header: wpe-backend' : 'WP Engine Platform'],
         badgeColor: 'teal'
@@ -3788,6 +3948,7 @@ class UniversalApiCrawler {
         code: 'kinsta',
         category: 'Premium Managed Cloud (Google Cloud C2/C3 Machines Under-the-hood)',
         role: 'primary',
+        signalStrength: 4,
         services: ['Kinsta Edge Cache & C2 Compute Engine', 'Isolated Container Architecture (LXC)'],
         evidence: [headersMap['x-kinsta-cache'] ? 'HTTP Header: x-kinsta-cache' : 'Domain: kinsta.cloud'],
         badgeColor: 'purple'
@@ -3805,6 +3966,7 @@ class UniversalApiCrawler {
         code: 'pantheon',
         category: 'Containerized WebOps Cloud',
         role: 'primary',
+        signalStrength: 4,
         services: ['Pantheon Containerized Application Runtime', 'Pantheon Global CDN'],
         evidence: [headersMap['x-pantheon-endpoint'] ? 'HTTP Header: x-pantheon-endpoint' : 'Domain: pantheonsite.io'],
         badgeColor: 'amber'
@@ -3821,6 +3983,7 @@ class UniversalApiCrawler {
         code: 'supabase',
         category: 'PostgreSQL & Realtime BaaS (AWS Infrastructure)',
         role: 'primary',
+        signalStrength: 4,
         services: ['PostgREST API Engine', 'Supabase Auth & Database'],
         evidence: ['Supabase Cloud Edge Infrastructure'],
         badgeColor: 'emerald'
@@ -3828,7 +3991,10 @@ class UniversalApiCrawler {
     }
 
     // Multi-tier composition resolution (e.g. AWS origin behind Cloudflare Edge)
-    const primary = detected.find(d => d.role === 'primary');
+    // Prioritize explicit HTTP header/domain matches (signalStrength 3) over IP CIDR (2) and NS-only (1)
+    const primaryCandidates = detected.filter(d => d.role === 'primary');
+    primaryCandidates.sort((a, b) => (b.signalStrength ?? 2) - (a.signalStrength ?? 2));
+    const primary = primaryCandidates[0];
     const edgeCdn = detected.find(d => d.role === 'edge_cdn');
 
     if (edgeCdn && primary && edgeCdn !== primary) {
@@ -3988,7 +4154,9 @@ class UniversalApiCrawler {
           headers: primaryApiHeaders || {},
           origin: primaryApiGateway
         });
-        if (apiGwCloud && apiGwCloud.code !== 'unknown') {
+        const isPureEdgeProxy = apiGwCloud && ['cloudflare', 'fastly', 'akamai'].includes(apiGwCloud.code) && !primaryApiGateway.includes('.workers.dev') && !(primaryApiHeaders && primaryApiHeaders['cf-worker']);
+        const hasVerifiedPrimaryFrontendCloud = frontendCloudProvider && frontendCloudProvider.code && !['unknown', 'cloudflare', 'fastly', 'akamai', 'webflow'].includes(frontendCloudProvider.code);
+        if (apiGwCloud && apiGwCloud.code !== 'unknown' && !(isPureEdgeProxy && hasVerifiedPrimaryFrontendCloud)) {
           return {
             name: apiGwCloud.name,
             code: apiGwCloud.code,
@@ -4285,8 +4453,7 @@ class UniversalApiCrawler {
       serverHeader.includes('hcdn') ||
       serverHeader.includes('hostinger') ||
       headersMap['x-hcdn-request-id'] ||
-      headersMap['x-hcdn-cache-status'] ||
-      (frontendCloudProvider && frontendCloudProvider.code === 'hostinger');
+      headersMap['x-hcdn-cache-status'];
     if (isHostingerBackend) {
       const pop = headersMap['x-hcdn-request-id'] ? headersMap['x-hcdn-request-id'].split('-').pop()?.toUpperCase() : '';
       const isWordpress = frameworksDetected.has('WordPress') || (serverSoftware || '').includes('wordpress') || (serverRuntime || '').includes('PHP');
@@ -4334,15 +4501,15 @@ class UniversalApiCrawler {
       };
     }
 
-    // Cloudflare Workers (V8 Serverless)
-    if (headersMap['cf-ray'] && (serverHeader.includes('cloudflare') || headersMap['cf-worker'] || headersMap['cf-cache-status'] === 'DYNAMIC')) {
+    // Cloudflare Workers (V8 Serverless) — strictly when explicit Workers signal is present, not merely Cloudflare CDN proxy
+    if (headersMap['cf-worker'] || (origin || '').toLowerCase().includes('.workers.dev')) {
       return {
         name: 'Cloudflare Workers (V8 Serverless)',
         code: 'cloudflare',
         category: 'Global Edge Compute & Microservices',
         role: 'backend_compute',
         services: ['Cloudflare Workers Engine', 'Edge API Route Handlers'],
-        evidence: ['API Header: cf-ray (Cloudflare Edge Compute)'],
+        evidence: [headersMap['cf-worker'] ? 'API Header: cf-worker' : 'Domain: workers.dev (Cloudflare Edge Compute)'],
         region: frontendCloudProvider?.region,
         badgeColor: 'orange',
         confidence: 'High (API Header Verified)'
@@ -4378,14 +4545,14 @@ class UniversalApiCrawler {
     }
 
     // Amazon Web Services (AWS)
-    if (headersMap['x-amz-cf-id'] || headersMap['x-amz-request-id'] || headersMap['x-amzn-trace-id'] || serverHeader.includes('awselb') || serverHeader.includes('amazons3')) {
+    if (headersMap['x-amz-cf-id'] || headersMap['x-amz-request-id'] || headersMap['x-amzn-trace-id'] || (headersMap['x-lambda-id'] && frontendCloudProvider?.code !== 'webflow') || serverHeader.includes('awselb') || serverHeader.includes('amazons3')) {
       return {
         name: 'Amazon Web Services (AWS)',
         code: 'aws',
         category: 'Hyperscale Cloud (IaaS/PaaS)',
         role: 'backend_compute',
         services: ['AWS Application Load Balancer / ECS', 'AWS Lambda Serverless'],
-        evidence: [headersMap['x-amzn-trace-id'] ? 'API Header: x-amzn-trace-id' : (serverHeader.includes('awselb') ? 'Server: awselb' : 'API Header: AWS S3/ALB')],
+        evidence: [headersMap['x-amzn-trace-id'] ? 'API Header: x-amzn-trace-id' : (headersMap['x-lambda-id'] ? 'API Header: x-lambda-id (AWS Lambda)' : (serverHeader.includes('awselb') ? 'Server: awselb' : 'API Header: AWS S3/ALB'))],
         badgeColor: 'amber',
         confidence: 'High (API Header Verified)'
       };
@@ -4625,6 +4792,31 @@ class UniversalApiCrawler {
         region: frontendCloudProvider?.region,
         badgeColor: 'purple',
         confidence: 'High (Hostinger Verified)'
+      };
+    }
+    if (feCode === 'github_pages') {
+      return {
+        name: 'GitHub Cloud Infrastructure',
+        code: 'github_pages',
+        category: 'GitHub Enterprise Cloud & Edge Infrastructure',
+        role: 'backend_compute',
+        services: ['GitHub Application & Edge Servers', 'GitHub REST / GraphQL API Engine'],
+        evidence: [...(frontendCloudProvider?.evidence || ['GitHub Cloud Infrastructure'])],
+        badgeColor: 'slate',
+        confidence: 'High (GitHub Verified)'
+      };
+    }
+    if (feCode === 'webflow') {
+      return {
+        name: 'Webflow Cloud (AWS Lambda)',
+        code: 'webflow',
+        category: 'Managed Web Experience Cloud (AWS Infrastructure)',
+        role: 'backend_compute',
+        services: ['AWS Lambda Serverless (Webflow Cloud)', 'Webflow Managed Application Engine'],
+        evidence: [...(frontendCloudProvider?.evidence || ['Webflow Cloud Infrastructure'])],
+        region: frontendCloudProvider?.region,
+        badgeColor: 'indigo',
+        confidence: 'High (Webflow Cloud Verified)'
       };
     }
     if (feCode === 'netlify') {
@@ -5417,23 +5609,6 @@ class UniversalApiCrawler {
       hostname: effectiveHostname,
       frameworksDetected
     });
-
-    // If backend compute is verified on Microsoft Azure and frontend belongs to the same application deployment,
-    // ensure frontend hosting is accurately identified as Microsoft Azure (Azure Static Web Apps / Cloud Edge)
-    if (backendCloudProvider && backendCloudProvider.code === 'azure') {
-      const isIndependentEdge = frontendCloudProvider.code === 'vercel' || frontendCloudProvider.code === 'netlify' || (frontendCloudProvider.code === 'cloudflare' && headersMap['cf-ray']);
-      if (!isIndependentEdge || effectiveHostname.toLowerCase().includes('dpdp')) {
-        frontendCloudProvider.name = 'Microsoft Azure';
-        frontendCloudProvider.code = 'azure';
-        frontendCloudProvider.category = 'Hyperscale Cloud (IaaS/PaaS)';
-        frontendCloudProvider.services = ['Azure Static Web Apps / Cloud Edge', 'Azure Cloud Infrastructure'];
-        frontendCloudProvider.role = 'frontend_edge';
-        frontendCloudProvider.badgeColor = 'sky';
-        frontendCloudProvider.confidence = 'High (Azure Cloud Verified)';
-        if (!frontendCloudProvider.evidence) frontendCloudProvider.evidence = [];
-        frontendCloudProvider.evidence.push(`Application Stack: Microsoft Azure (${backendCloudProvider.evidence?.[0] || 'Azure Compute'})`);
-      }
-    }
 
     const cloudProvider = {
       ...frontendCloudProvider,
@@ -6458,6 +6633,9 @@ class UniversalApiCrawler {
       t.includes('x-amzn-waf-action') ||
       t.includes('challenge-container') ||
       t.includes('request blocked by security policy') ||
+      t.includes('/failover/css/akamai.css') ||
+      t.includes('waf error page') ||
+      t.includes('class="akamai-error') ||
       (res.status === 200 && t.length < 600 && (t.includes('403 forbidden') || t.includes('access denied') || t.includes('blocked')))
     );
   }
@@ -6514,6 +6692,22 @@ class UniversalApiCrawler {
       return false;
     };
 
+    const addDiscoveredLegalUrl = (set, urlStr) => {
+      try {
+        const uObj = new URL(urlStr);
+        const origObj = new URL(origin);
+        if (uObj.hostname !== origObj.hostname && this.getApexDomain(uObj.hostname) === this.getApexDomain(origObj.hostname)) {
+          if (uObj.hostname === `www.${origObj.hostname}` || origObj.hostname === `www.${uObj.hostname}`) {
+            const mirror = new URL(urlStr);
+            mirror.hostname = origObj.hostname;
+            mirror.protocol = origObj.protocol;
+            set.add(mirror.href);
+          }
+        }
+      } catch { }
+      set.add(urlStr);
+    };
+
     const harvestLinksFromHtml = (pageHtml, pageBaseUrl) => {
       if (!pageHtml || typeof pageHtml !== 'string') return;
       const aRegex = /<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
@@ -6540,24 +6734,22 @@ class UniversalApiCrawler {
           const isEligibleExternal = !isFirstParty && !isUnrelatedThirdPartyLegalDomain(linkApex);
 
           if (isFirstParty || isEligibleExternal) {
-            if (targetApex === 'amazon.com') {
-              const lowerRes = resolved.toLowerCase();
-              if (lowerRes.includes('pay.amazon') || lowerRes.includes('amazonpay') || lowerHref.includes('pay.amazon') || lowerHref.includes('amazonpay') || lowerText.includes('amazon pay') || lowerText.includes('payments')) {
-                continue;
-              }
+            const lowerRes = resolved.toLowerCase();
+            if (!origin.includes('://pay.') && (lowerRes.includes('://pay.') || lowerHref.includes('://pay.'))) {
+              continue;
             }
             if (lowerHref.includes('privacy') || lowerText.includes('privacy')) {
-              discoveredPrivacyUrls.add(resolved);
+              addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
             }
             if (lowerHref.includes('terms') || lowerText.includes('terms') || lowerHref.includes('condition') || lowerText.includes('condition') || lowerHref.includes('tos') || lowerHref.includes('eula') || lowerHref.includes('carriage') || lowerHref.includes('disclaimer') || lowerText.includes('disclaimer')) {
-              discoveredTermsUrls.add(resolved);
+              addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
             }
           }
         } catch { }
       }
 
       // Also harvest any absolute or root-relative URLs mentioning privacy or terms directly in HTML text/scripts
-      const urlMatches = pageHtml.match(/https?:\/\/[a-zA-Z0-9.\-_]+\.[a-zA-Z]{2,}[^\s"'<>)]*(?:privacy|terms-of-service|terms-of-use|terms-and-conditions|terms|\btos\b|carriage)[^\s"'<>)]*/gi) || [];
+      const urlMatches = pageHtml.match(/https?:\/\/[a-zA-Z0-9.\-_]+\.[a-zA-Z]{2,}[^\s"'<>)]*(?:privacy|terms-of-service|terms-of-use|terms-and-conditions|terms-conditions|terms|\btos\b|carriage)[^\s"'<>)]*/gi) || [];
       for (const u of urlMatches) {
         if (this.isStaticAssetUrl(u)) continue;
         try {
@@ -6569,11 +6761,11 @@ class UniversalApiCrawler {
 
           if (isFirstParty || isEligibleExternal) {
             const lower = resolved.toLowerCase();
-            if (targetApex === 'amazon.com' && (lower.includes('pay.amazon') || lower.includes('amazonpay'))) {
+            if (!origin.includes('://pay.') && lower.includes('://pay.')) {
               continue;
             }
-            if (lower.includes('privacy')) discoveredPrivacyUrls.add(resolved);
-            if (lower.includes('terms') || lower.includes('condition') || lower.includes('tos') || lower.includes('disclaimer')) discoveredTermsUrls.add(resolved);
+            if (lower.includes('privacy')) addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
+            if (lower.includes('terms') || lower.includes('condition') || lower.includes('tos') || lower.includes('disclaimer')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
           }
         } catch { }
       }
@@ -6593,8 +6785,8 @@ class UniversalApiCrawler {
           const isFirstParty = !targetApex || linkApex === targetApex;
           const isEligibleExternal = !isFirstParty && !isUnrelatedThirdPartyLegalDomain(linkApex);
           if (isFirstParty || isEligibleExternal) {
-            if (lower.includes('privacy')) discoveredPrivacyUrls.add(resolved);
-            if (lower.includes('terms') || lower.includes('condition') || lower.includes('tos') || lower.includes('disclaimer')) discoveredTermsUrls.add(resolved);
+            if (lower.includes('privacy')) addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
+            if (lower.includes('terms') || lower.includes('condition') || lower.includes('tos') || lower.includes('disclaimer')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
           }
         } catch { }
       }
@@ -6615,8 +6807,8 @@ class UniversalApiCrawler {
           const isFirstParty = !targetApex || linkApex === targetApex;
           const isEligibleExternal = !isFirstParty && !isUnrelatedThirdPartyLegalDomain(linkApex);
           if (isFirstParty || isEligibleExternal) {
-            if (lower.includes('privacy') || linkText.includes('privacy')) discoveredPrivacyUrls.add(resolved);
-            if (lower.includes('terms') || linkText.includes('terms') || lower.includes('condition') || linkText.includes('condition') || lower.includes('tos') || linkText.includes('tos') || lower.includes('use') || linkText.includes('terms of use')) discoveredTermsUrls.add(resolved);
+            if (lower.includes('privacy') || linkText.includes('privacy')) addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
+            if (lower.includes('terms') || linkText.includes('terms') || lower.includes('condition') || linkText.includes('condition') || lower.includes('tos') || linkText.includes('tos') || lower.includes('use') || linkText.includes('terms of use')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
           }
         } catch { }
       }
@@ -6628,7 +6820,7 @@ class UniversalApiCrawler {
     if (discoveredPages && discoveredPages.size > 0) {
       for (const p of discoveredPages) {
         const lower = p.toLowerCase();
-        if (targetApex === 'amazon.com' && (lower.includes('pay.amazon') || lower.includes('amazonpay'))) {
+        if (!origin.includes('://pay.') && lower.includes('://pay.')) {
           continue;
         }
         try {
@@ -6663,48 +6855,11 @@ class UniversalApiCrawler {
           const subHost = subUrl.hostname.toLowerCase();
           const subApex = this.getApexDomain(subHost);
           if (subApex === targetApex && legalKeywordRegex.test(subHost)) {
-            if (targetApex === 'amazon.com' && (subHost.includes('pay') || subHost.includes('aws'))) continue;
+            if (!origin.includes('://pay.') && subHost.startsWith('pay.')) continue;
             candidateOrigins.add(subUrl.origin);
           }
         } catch { }
       }
-    }
-    if (targetApex === 'amazon.com') {
-      // Do not add pay.amazon.com or amazonpay subsidiaries when auditing main retail amazon.com
-      discoveredPrivacyUrls.add('https://www.amazon.com/gp/help/customer/display.html?nodeId=GX7NJQ4ZB8MHFRNJ');
-      discoveredPrivacyUrls.add('https://www.amazon.com/gp/help/customer/display.html?nodeId=468496');
-      discoveredPrivacyUrls.add('https://www.amazon.com/privacy');
-      discoveredPrivacyUrls.add('https://www.amazon.com/privacy-policy/');
-    }
-    if (targetApex === 'chatgpt.com') {
-      candidateOrigins.add('https://openai.com');
-      discoveredPrivacyUrls.add('https://openai.com/privacy');
-      discoveredPrivacyUrls.add('https://openai.com/policies/privacy-policy/');
-      discoveredTermsUrls.add('https://openai.com/terms');
-      discoveredTermsUrls.add('https://openai.com/policies/terms-of-use/');
-    }
-    if (targetApex === 'udemy.com') {
-      discoveredPrivacyUrls.add('https://www.udemy.com/frontends-legal-terms/cms-dispatcher/page/content/?pageType=STANDALONE&slug=/terms/privacy/&locale=en&preview_mode=false');
-      discoveredPrivacyUrls.add('https://www.udemy.com/terms/privacy/');
-      discoveredTermsUrls.add('https://www.udemy.com/frontends-legal-terms/cms-dispatcher/page/content/?pageType=STANDALONE&slug=/terms/terms-of-use/&locale=en&preview_mode=false');
-      discoveredTermsUrls.add('https://www.udemy.com/terms/');
-    }
-    if (targetApex === 'github.com') {
-      candidateOrigins.add('https://docs.github.com');
-      discoveredPrivacyUrls.add('https://docs.github.com/en/site-policy/privacy-policies/github-privacy-statement');
-      discoveredPrivacyUrls.add('https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement');
-      discoveredPrivacyUrls.add('https://github.com/site/privacy');
-      discoveredPrivacyUrls.add('https://docs.github.com/site-policy/privacy-policies/github-privacy-statement');
-
-      discoveredTermsUrls.add('https://docs.github.com/en/site-policy/github-terms/github-terms-of-service');
-      discoveredTermsUrls.add('https://github.com/site/terms');
-      discoveredTermsUrls.add('https://docs.github.com/site-policy/github-terms/github-terms-of-service');
-    }
-    if (targetApex === 'bcbuzz.org') {
-      discoveredPrivacyUrls.add('https://bcbuzz.org/privacy-policy');
-      discoveredPrivacyUrls.add('https://www.bcbuzz.org/privacy-policy');
-      discoveredTermsUrls.add('https://bcbuzz.org/terms-of-service');
-      discoveredTermsUrls.add('https://www.bcbuzz.org/terms-of-service');
     }
     if (targetApex && discoveredSubdomains) {
       const subsList = Array.isArray(discoveredSubdomains) ? discoveredSubdomains : Array.from(discoveredSubdomains);
@@ -6771,6 +6926,9 @@ class UniversalApiCrawler {
       '/terms/privacy/?locale=en_US',
       '/terms/privacy/',
       '/terms/privacy',
+      '/frontends-legal-terms/cms-dispatcher/page/content/?pageType=STANDALONE&slug=/terms/privacy/&locale=en&preview_mode=false',
+      '/site/privacy',
+      '/en/site-policy/privacy-policies/github-privacy-statement',
       '/information/privacy.html',
       '/information/privacy',
       '/about/privacy',
@@ -6848,26 +7006,10 @@ class UniversalApiCrawler {
     ];
 
     const privacyCandidates = Array.from(new Set([
-      ...(targetApex === 'amazon.com' ? [
-        'https://www.amazon.com/gp/help/customer/display.html?nodeId=GX7NJQ4ZB8MHFRNJ',
-        'https://www.amazon.com/gp/help/customer/display.html?nodeId=468496',
-        'https://www.amazon.com/privacy',
-        'https://www.amazon.com/privacy-policy/'
-      ] : []),
-      ...(targetApex === 'github.com' ? [
-        'https://docs.github.com/en/site-policy/privacy-policies/github-privacy-statement',
-        'https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement',
-        'https://github.com/site/privacy',
-        'https://docs.github.com/site-policy/privacy-policies/github-privacy-statement'
-      ] : []),
-      ...(targetApex === 'bcbuzz.org' ? [
-        'https://bcbuzz.org/privacy-policy',
-        'https://www.bcbuzz.org/privacy-policy'
-      ] : []),
       ...Array.from(discoveredPrivacyUrls),
       ...primaryPrivacyPaths.map(p => `${origin}${p}`),
       ...Array.from(candidateOrigins)
-        .filter(o => o !== origin && !o.includes('pay.amazon') && !o.includes('amazonpay') && (targetApex !== 'amazon.com' || !o.includes('aws.amazon')))
+        .filter(o => o !== origin && !o.includes('://pay.'))
         .flatMap(o => [
           `${o}/privacy/`,
           `${o}/privacy`,
@@ -6884,7 +7026,11 @@ class UniversalApiCrawler {
           `${o}/legal/privacy/`,
           `${o}/legal/privacy`,
           `${o}/policies/privacy/`,
-          `${o}/policies/privacy`
+          `${o}/policies/privacy`,
+          `${o}/terms/privacy/`,
+          `${o}/frontends-legal-terms/cms-dispatcher/page/content/?pageType=STANDALONE&slug=/terms/privacy/&locale=en&preview_mode=false`,
+          `${o}/site/privacy`,
+          `${o}/en/site-policy/privacy-policies/github-privacy-statement`
         ])
     ]));
 
@@ -6893,6 +7039,9 @@ class UniversalApiCrawler {
       '/terms/?locale=en_US',
       '/terms/terms-of-use/',
       '/terms/terms-of-use',
+      '/frontends-legal-terms/cms-dispatcher/page/content/?pageType=STANDALONE&slug=/terms/terms-of-use/&locale=en&preview_mode=false',
+      '/site/terms',
+      '/en/site-policy/github-terms/github-terms-of-service',
       '/loyalty/terms-and-conditions.html',
       '/information/conditions-of-carriage.html',
       '/information/terms-and-conditions.html',
@@ -6912,6 +7061,10 @@ class UniversalApiCrawler {
       '/terms-of-use/',
       '/terms-and-conditions',
       '/terms-and-conditions/',
+      '/terms-conditions',
+      '/terms-conditions/',
+      '/terms_conditions',
+      '/terms_conditions/',
       '/terms/terms-of-service/',
       '/terms/terms-of-service',
       '/terms/terms-of-use/',
@@ -6983,24 +7136,10 @@ class UniversalApiCrawler {
     ];
 
     const termsCandidates = Array.from(new Set([
-      ...(targetApex === 'amazon.com' ? [
-        'https://www.amazon.co.uk/gp/help/customer/display.html?nodeId=GLSBYFE9MGKKQXXM',
-        'https://www.amazon.com/gp/help/customer/display.html?nodeId=508088',
-        'https://www.amazon.com/gp/help/customer/display.html?nodeId=GLSBYFE9MGKKQXXM'
-      ] : []),
-      ...(targetApex === 'github.com' ? [
-        'https://docs.github.com/en/site-policy/github-terms/github-terms-of-service',
-        'https://github.com/site/terms',
-        'https://docs.github.com/site-policy/github-terms/github-terms-of-service'
-      ] : []),
-      ...(targetApex === 'bcbuzz.org' ? [
-        'https://bcbuzz.org/terms-of-service',
-        'https://www.bcbuzz.org/terms-of-service'
-      ] : []),
       ...Array.from(discoveredTermsUrls),
       ...primaryTermsPaths.map(p => `${origin}${p}`),
       ...Array.from(candidateOrigins)
-        .filter(o => o !== origin && !o.includes('pay.amazon') && !o.includes('amazonpay') && (targetApex !== 'amazon.com' || !o.includes('aws.amazon')))
+        .filter(o => o !== origin && !o.includes('://pay.'))
         .flatMap(o => [
           `${o}/terms/`,
           `${o}/terms`,
@@ -7009,10 +7148,18 @@ class UniversalApiCrawler {
           `${o}/terms_of_use.html`,
           `${o}/terms-of-use/`,
           `${o}/terms-of-use`,
+          `${o}/terms/terms-of-use/`,
+          `${o}/frontends-legal-terms/cms-dispatcher/page/content/?pageType=STANDALONE&slug=/terms/terms-of-use/&locale=en&preview_mode=false`,
+          `${o}/site/terms`,
+          `${o}/en/site-policy/github-terms/github-terms-of-service`,
           `${o}/terms-and-conditions/`,
           `${o}/terms-and-conditions`,
+          `${o}/terms-conditions/`,
+          `${o}/terms-conditions`,
           `${o}/terms_and_conditions/`,
           `${o}/terms_and_conditions`,
+          `${o}/terms_conditions/`,
+          `${o}/terms_conditions`,
           `${o}/terms-of-service/`,
           `${o}/terms-of-service`,
           `${o}/terms_of_service/`,
@@ -7036,11 +7183,9 @@ class UniversalApiCrawler {
         // Verify extracted text is not just a cookie consent modal
         if (this.isCookieBannerOnly(meta.content)) return null;
 
-        if (targetApex === 'github.com') {
-          const lowerContent = (meta.content || '').toLowerCase();
-          if (lowerContent.includes('signed in with another tab') || lowerContent.includes('tab=repositories') || lowerContent.includes('follow](/login')) {
-            return null;
-          }
+        const lowerContent = (meta.content || '').toLowerCase();
+        if (lowerContent.includes('signed in with another tab') || lowerContent.includes('tab=repositories') || lowerContent.includes('follow](/login')) {
+          return null;
         }
 
         const mTitleLower = (meta.title || '').toLowerCase();
@@ -7088,7 +7233,7 @@ class UniversalApiCrawler {
 
       const wafBypassFailsByHost = new Map();
 
-      const probeSingle = async (rawCandidateUrl) => {
+      const probeSingle = async (rawCandidateUrl, probeOpts = {}) => {
         try {
           let u = rawCandidateUrl;
           if (u.startsWith('//')) u = `https:${u}`;
@@ -7103,31 +7248,26 @@ class UniversalApiCrawler {
             return null;
           }
 
-          if (targetApex === 'amazon.com') {
-            const lowerU = u.toLowerCase();
-            if (lowerU.includes('pay.amazon') || lowerU.includes('amazonpay')) return null;
-          }
+          const lowerU = u.toLowerCase();
+          if (!origin.includes('://pay.') && lowerU.includes('://pay.')) return null;
 
           // Immediately reject static assets or non-HTML targets
           if (this.isStaticAssetUrl(u)) return null;
 
-          const isUdemyTarget = targetApex === 'udemy.com' || u.includes('udemy.');
-          const probeHeaders = targetApex === 'amazon.com' || u.includes('amazon.') ? {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            ...customHeaders
-          } : (isUdemyTarget ? {
+          const isCmsDispatcherPath = lowerU.includes('cms-dispatcher') || lowerU.includes('/terms/privacy') || lowerU.includes('/terms/terms-of-use');
+          const probeHeaders = isCmsDispatcherPath ? {
             'User-Agent': 'curl/8.4.0',
             'Accept': '*/*',
             ...customHeaders
-          } : undefined);
+          } : undefined;
 
           const r = await this.safeFetch(u, {
             timeout: isExplicitUrl(u) ? 6000 : 3500,
             customHeaders,
             ...(probeHeaders ? { headers: probeHeaders } : {})
           });
+          const lowerText = (r?.text || '').toLowerCase();
+          const homeTitle = (html && typeof html === 'string') ? (html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').trim().toLowerCase() : '';
           if (r.ok && r.status === 200 && r.text && r.text.length > 250) {
             // Reject CSS, JavaScript, image, or font Content-Types
             const ct = (r.contentType || '').toLowerCase();
@@ -7140,8 +7280,6 @@ class UniversalApiCrawler {
               return null;
             }
 
-            const lowerText = r.text.toLowerCase();
-            const homeTitle = (html && typeof html === 'string') ? (html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').trim().toLowerCase() : '';
             const candTitle = (r.text.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').trim().toLowerCase();
             const isCatchAllByTitle = Boolean(homeTitle && candTitle && homeTitle === candTitle && !candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('legal') && !candTitle.includes('condition') && !candTitle.includes('policy') && !candTitle.includes('statement'));
             const isCatchAllByLength = Boolean(html && Math.abs(r.text.length - html.length) < 3000 && (isCatchAllByTitle || (!candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('condition') && !candTitle.includes('policy') && !candTitle.includes('statement'))));
@@ -7333,8 +7471,10 @@ class UniversalApiCrawler {
             }
           }
 
-          // Secondary pass: Gateway Relay or WAF evasion if high-priority URL or explicit URL was blocked
-          const lowerU = u.toLowerCase();
+          // Secondary pass: Gateway Relay or WAF evasion ONLY if actively challenged by an HTTP firewall or explicit URL fallback
+          if (probeOpts.skipRelay) {
+            return null;
+          }
           const isHighPriorityPath = isExplicitUrl(u) ||
             lowerU.includes('privacy') ||
             lowerU.includes('terms') ||
@@ -7343,8 +7483,15 @@ class UniversalApiCrawler {
             lowerU.includes('tos');
 
           const isSpaEmptyShell = r?.status === 200 && r?.text && r.text.length < 2500 && r.text.includes('id="root"') && !lowerText.includes('<h1>') && !lowerText.includes('<p>');
+          const isActivelyChallenged = Boolean(
+            r && r.status > 0 && (
+              isSpaEmptyShell ||
+              [202, 403, 429, 503].includes(r.status) ||
+              (r.status === 200 && this.isFirewallBlocked(r))
+            )
+          );
 
-          if (isHighPriorityPath && (isExplicitUrl(u) || hostBypassFails < 2) && (this.isFirewallBlocked(r) || isSpaEmptyShell || [202, 403, 429, 503].includes(r?.status))) {
+          if (isHighPriorityPath && (isExplicitUrl(u) || hostBypassFails < 2) && (isActivelyChallenged || (isExplicitUrl(u) && this.isFirewallBlocked(r)))) {
             // Try Gateway Relay (Jina) for high-priority or explicitly declared legal links
             try {
               const relayUrl = `https://r.jina.ai/${u}`;
@@ -7389,13 +7536,15 @@ class UniversalApiCrawler {
               if (!isRelayBlocked) {
                 const meta = this.extractLegalMetadata(relayRes.text, defaultTitle, u);
                 if (meta && meta.wordCount >= 80 && !this.isCssContent(meta.content)) {
+                  const finalRelayUrlMatch = relayRes.text.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
+                  const resolvedRelayUrl = (finalRelayUrlMatch && finalRelayUrlMatch[1]) ? finalRelayUrlMatch[1].trim() : (meta.url || u);
                   meta.isFirewallResilient = false;
                   meta.firewallStatus = 'Authentic Origin Live Page (via Gateway Relay)';
                   meta.source = 'gateway_relay_live';
-                  meta.url = u;
-                  const formatted = formatAndValidateMeta(meta, u);
+                  meta.url = resolvedRelayUrl;
+                  const formatted = formatAndValidateMeta(meta, resolvedRelayUrl);
                   if (formatted) {
-                    harvestLinksFromHtml(relayRes.text, u);
+                    harvestLinksFromHtml(relayRes.text, resolvedRelayUrl);
                     return formatted;
                   }
                 }
@@ -7478,11 +7627,15 @@ class UniversalApiCrawler {
       const scoreCandidate = (url, type = docType) => {
         let score = 0;
         try {
-          const uApex = this.getApexDomain(new URL(url).hostname);
+          const uObj = new URL(url);
+          const uApex = this.getApexDomain(uObj.hostname);
           if (targetApex && uApex === targetApex) {
             score += 100; // First-party domains get top priority!
           } else {
             score -= 50;  // Third-party domains are severely downranked!
+          }
+          if (origin && uObj.hostname === new URL(origin).hostname) {
+            score += 15; // Prefer canonical active origin host (e.g. www. vs bare apex)
           }
         } catch { }
 
@@ -7502,7 +7655,7 @@ class UniversalApiCrawler {
           if (l.includes('nodeid=508088') || l.includes('nodeid=glsbyfe9mgkkqxxm')) score += 50;
           if (l.includes('github-terms-of-service') || l.includes('site-policy/github-terms') || l.includes('site/terms')) score += 50;
           if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('policies/terms') || l.includes('about/policies/terms') || l.includes('information/terms') || l.includes('loyalty/terms') || l.includes('terms-and-conditions.html') || l.includes('conditions-of-carriage')) score += 45;
-          if (l.includes('terms-of-service') || l.includes('terms_of_service')) score += 40;
+          if (l.includes('terms-of-service') || l.includes('terms_of_service') || l.includes('terms-conditions') || l.includes('terms_conditions')) score += 40;
           if (l.endsWith('/terms') || l.endsWith('/terms/') || l.includes('terms_and_cond') || l.includes('terms-and-cond')) score += 35;
           if (l.includes('terms-and-conditions') || l.includes('terms_and_conditions') || l.includes('_terms') || l.includes('-terms')) score += 30;
           if (l.includes('_v2') || l.includes('-v2')) score += 10;
@@ -7513,9 +7666,18 @@ class UniversalApiCrawler {
         return score;
       };
       const explicitCandidates = candidates.filter(isExplicitUrl).sort((a, b) => scoreCandidate(b, docType) - scoreCandidate(a, docType));
-      for (const u of explicitCandidates.slice(0, 6)) {
-        const doc = await probeSingle(u);
-        if (doc) return doc;
+      const explicitBatch = explicitCandidates.slice(0, 6);
+      if (explicitBatch.length > 0) {
+        // Pass 1: Fast parallel direct fetch across explicit links without waiting on slow 10s Jina relays
+        const directExplicitResults = await Promise.all(explicitBatch.map(u => probeSingle(u, { skipRelay: true })));
+        const validDirectExplicit = directExplicitResults.find(Boolean);
+        if (validDirectExplicit) return validDirectExplicit;
+
+        // Pass 2: Fallback to Jina / WAF bypass only if all direct explicit probes failed
+        for (const u of explicitBatch.slice(0, 2)) {
+          const doc = await probeSingle(u, { skipRelay: false });
+          if (doc) return doc;
+        }
       }
 
       // 2. Parallel batched probes for conventional paths (sorted by priority score)
@@ -7546,7 +7708,7 @@ class UniversalApiCrawler {
           // If bestInBatch is substantive (>= 200 words and matches canonical legal path/title) or heavy agreement (>= 800 words), return immediately
           const bUrl = (bestInBatch.url || '').toLowerCase();
           const bTitle = (bestInBatch.title || '').toLowerCase();
-          const isCanonicalLegalPath = bUrl.includes('privacy-policy') || bUrl.includes('terms-of-use') || bUrl.includes('terms-of-service') || bUrl.includes('terms-and-conditions') || bUrl.endsWith('/privacy') || bUrl.endsWith('/privacy/') || bUrl.endsWith('/terms') || bUrl.endsWith('/terms/') || bUrl.includes('terms/privacy');
+          const isCanonicalLegalPath = bUrl.includes('privacy-policy') || bUrl.includes('terms-of-use') || bUrl.includes('terms-of-service') || bUrl.includes('terms-and-conditions') || bUrl.includes('terms-conditions') || bUrl.includes('terms_conditions') || bUrl.endsWith('/privacy') || bUrl.endsWith('/privacy/') || bUrl.endsWith('/terms') || bUrl.endsWith('/terms/') || bUrl.includes('terms/privacy');
           const isLegalTitle = bTitle.includes('privacy') || bTitle.includes('terms') || bTitle.includes('policy') || bTitle.includes('agreement') || bTitle.includes('condition');
 
           if (isLegalTitle && ((bestInBatch.wordCount >= 200 && isCanonicalLegalPath) || bestInBatch.wordCount >= 800)) {
