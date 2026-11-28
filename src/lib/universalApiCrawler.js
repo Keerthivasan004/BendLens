@@ -6386,26 +6386,47 @@ class UniversalApiCrawler {
       const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
       let contentHtml = bodyMatch ? bodyMatch[1] : html;
 
-      // Strip non-content chrome blocks (scripts, styles, SVGs, nav, headers, footers, noscript, iframes, comments, and cookie consent modals)
+      // Strip non-content chrome blocks (scripts, styles, SVGs, nav, site headers, footers, noscript, iframes, comments, and cookie consent modals)
+      // Preserve document/article <header> blocks that contain the page's <h1> title and no <nav>
       contentHtml = this.stripCookieConsentContent(contentHtml);
       contentHtml = contentHtml
         .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
         .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
         .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '')
         .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, '')
-        .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, '')
+        .replace(/<header\b[^>]*>([\s\S]*?)<\/header>/gi, (full, inner) => {
+          if (/<h1\b/i.test(inner) && !/<ul\b[\s\S]*?<li\b[\s\S]*?<li\b[\s\S]*?<li\b/i.test(inner)) {
+            return inner;
+          }
+          return '';
+        })
         .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, '')
         .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, '')
         .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '')
         .replace(/<!--[\s\S]*?-->/g, '');
 
       // Check if <main> or <article> contains substantial substantive text
-      const mainMatch = contentHtml.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i) ||
-        contentHtml.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
-      if (mainMatch && mainMatch[1] && mainMatch[1].length > 1000) {
-        const mainWords = mainMatch[1].replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean);
+      const mainTagMatch = contentHtml.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+      const articleTagMatch = !mainTagMatch ? contentHtml.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i) : null;
+      if (mainTagMatch && mainTagMatch[1] && mainTagMatch[1].length > 1000) {
+        const mainWords = mainTagMatch[1].replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean);
         if (mainWords.length > 150) {
-          contentHtml = mainMatch[1];
+          contentHtml = mainTagMatch[1];
+        }
+      } else if (articleTagMatch && articleTagMatch[1] && articleTagMatch[1].length > 1000) {
+        const articleWords = articleTagMatch[1].replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean);
+        if (articleWords.length > 150) {
+          // If an <h1> or key-info summary section appears right before <article>, preserve from <h1> through </article> (stripping TOC <aside>)
+          const artStartIdx = articleTagMatch.index || 0;
+          const artEndIdx = artStartIdx + articleTagMatch[0].length;
+          const beforeArticle = contentHtml.slice(0, artStartIdx);
+          const h1BeforeIdx = beforeArticle.search(/<h1\b/i);
+          if (h1BeforeIdx !== -1 && (artStartIdx - h1BeforeIdx) < 15000) {
+            const combined = contentHtml.slice(h1BeforeIdx, artEndIdx).replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, '');
+            contentHtml = combined;
+          } else {
+            contentHtml = articleTagMatch[1];
+          }
         }
       }
 
@@ -6437,8 +6458,9 @@ class UniversalApiCrawler {
           return cleanLabel ? `[${cleanLabel}](${href})` : '';
         });
 
-      // 2. Convert block structural elements with single-line heading normalization
+      // 2. Convert block structural elements with single-line heading normalization (convert <br> first so line breaks inside <p> are preserved)
       text = text
+        .replace(/<br\s*\/?>/gi, '\n')
         .replace(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi, (_, inner) => `\n\n# ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
         .replace(/<h2\b[^>]*>([\s\S]*?)<\/h2>/gi, (_, inner) => `\n\n## ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
         .replace(/<h3\b[^>]*>([\s\S]*?)<\/h3>/gi, (_, inner) => `\n\n### ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
@@ -6447,11 +6469,10 @@ class UniversalApiCrawler {
         .replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, '\n$1')
         .replace(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi, ' | $1')
         .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_, inner) => `\n- ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}`)
-        .replace(/<p\b[^>]*>([\s\S]*?)<\/p>/gi, (_, inner) => `\n\n${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
+        .replace(/<p\b[^>]*>([\s\S]*?)<\/p>/gi, (_, inner) => `\n\n${inner.replace(/<[^>]+>/g, ' ').replace(/[^\S\r\n]+/g, ' ').replace(/\s*\n\s*/g, '\n\n').trim()}\n\n`)
         .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) => `\n\n> ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
         .replace(/<(?:div|section|aside)\b[^>]*>/gi, '\n')
-        .replace(/<\/(?:div|section|aside)>/gi, '\n')
-        .replace(/<br\s*\/?>/gi, '\n');
+        .replace(/<\/(?:div|section|aside)>/gi, '\n');
 
       // Strip remaining HTML tags
       text = text.replace(/<[^>]+>/g, '');
@@ -6808,7 +6829,7 @@ class UniversalApiCrawler {
           const isEligibleExternal = !isFirstParty && !isUnrelatedThirdPartyLegalDomain(linkApex);
           if (isFirstParty || isEligibleExternal) {
             if (lower.includes('privacy') || linkText.includes('privacy')) addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
-            if (lower.includes('terms') || linkText.includes('terms') || lower.includes('condition') || linkText.includes('condition') || lower.includes('tos') || linkText.includes('tos') || lower.includes('use') || linkText.includes('terms of use')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
+            if (lower.includes('terms') || linkText.includes('terms') || lower.includes('condition') || linkText.includes('condition') || lower.includes('tos') || linkText.includes('tos') || lower.includes('terms-of-use') || lower.includes('termsofuse') || linkText.includes('terms of use')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
           }
         } catch { }
       }
@@ -6966,6 +6987,8 @@ class UniversalApiCrawler {
       '/privacypolicy/',
       '/privacypolicy.html',
       '/PrivacyPolicy.html',
+      '/en-us/privacy/privacystatement',
+      '/privacy/privacystatement',
       '/privacy-statement',
       '/privacy-statement/',
       '/privacy-statement.html',
@@ -7005,11 +7028,21 @@ class UniversalApiCrawler {
       '/in/english/privacy-policy/'
     ];
 
+    const primaryOrigins = [origin];
+    try {
+      const u = new URL(origin);
+      if (!u.hostname.startsWith('www.') && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(u.hostname) && !u.hostname.includes('localhost')) {
+        primaryOrigins.push(`${u.protocol}//www.${u.hostname}`);
+      } else if (u.hostname.startsWith('www.')) {
+        primaryOrigins.push(`${u.protocol}//${u.hostname.replace(/^www\./, '')}`);
+      }
+    } catch { }
+
     const privacyCandidates = Array.from(new Set([
       ...Array.from(discoveredPrivacyUrls),
-      ...primaryPrivacyPaths.map(p => `${origin}${p}`),
+      ...primaryOrigins.flatMap(po => primaryPrivacyPaths.map(p => `${po}${p}`)),
       ...Array.from(candidateOrigins)
-        .filter(o => o !== origin && !o.includes('://pay.'))
+        .filter(o => !primaryOrigins.includes(o) && !o.includes('://pay.'))
         .flatMap(o => [
           `${o}/privacy/`,
           `${o}/privacy`,
@@ -7137,9 +7170,9 @@ class UniversalApiCrawler {
 
     const termsCandidates = Array.from(new Set([
       ...Array.from(discoveredTermsUrls),
-      ...primaryTermsPaths.map(p => `${origin}${p}`),
+      ...primaryOrigins.flatMap(po => primaryTermsPaths.map(p => `${po}${p}`)),
       ...Array.from(candidateOrigins)
-        .filter(o => o !== origin && !o.includes('://pay.'))
+        .filter(o => !primaryOrigins.includes(o) && !o.includes('://pay.'))
         .flatMap(o => [
           `${o}/terms/`,
           `${o}/terms`,
@@ -7190,13 +7223,13 @@ class UniversalApiCrawler {
 
         const mTitleLower = (meta.title || '').toLowerCase();
         const candLower = (candidateUrl || meta.url || '').toLowerCase();
-        const isUrlRelevant = candLower.includes('privacy') || candLower.includes('terms') || candLower.includes('tos') || candLower.includes('legal') || candLower.includes('condition');
+        const isUrlRelevant = docType === 'privacy'
+          ? (candLower.includes('privacy') || candLower.includes('data-protection') || candLower.includes('nodeid=468496') || candLower.includes('nodeid=gx7njq4zb8mhfrnj') || candLower.includes('nodeid=201909010'))
+          : (candLower.includes('terms') || candLower.includes('tos') || candLower.includes('condition') || candLower.includes('disclaimer') || candLower.includes('carriage') || candLower.includes('eula') || candLower.includes('website-policy') || candLower.includes('nodeid=508088') || candLower.includes('nodeid=glsbyfe9mgkkqxxm'));
 
         const isTitleRelevant = docType === 'privacy'
           ? (mTitleLower.includes('privacy') || mTitleLower.includes('policy') || mTitleLower.includes('data') || mTitleLower.includes('protection') || mTitleLower.includes('cookie') || mTitleLower.includes('notice'))
           : (mTitleLower.includes('terms') || mTitleLower.includes('condition') || mTitleLower.includes('use') || mTitleLower.includes('agreement') || mTitleLower.includes('carriage') || mTitleLower.includes('legal') || mTitleLower.includes('policy') || mTitleLower.includes('disclaimer'));
-
-        const hasSubstantiveClauses = meta.keyClauses && meta.keyClauses.length >= 2;
 
         let candPath = '';
         try { candPath = new URL(meta.url || candidateUrl).pathname; } catch { }
@@ -7205,16 +7238,13 @@ class UniversalApiCrawler {
           return null;
         }
 
-        // Universal title normalization for ANY website when title is a brand slogan or missing
-        if (!isTitleRelevant && (isUrlRelevant || isExplicitUrl(candidateUrl) || hasSubstantiveClauses)) {
-          if (meta.wordCount < 500) {
+        // Universal title normalization for ANY website when title is a brand slogan or missing, strictly requiring a relevant legal URL
+        if (!isTitleRelevant) {
+          if (!isUrlRelevant || meta.wordCount < 500) {
             return null;
           }
           const entity = this.getEntityName(targetUrl || origin, projectName);
           meta.title = docType === 'privacy' ? `${entity} Privacy Policy` : `${entity} Terms of Use`;
-        } else if (!isTitleRelevant && meta.wordCount < 500) {
-          // Reject generic landing pages or home page redirects that lack legal terminology and have short word count
-          return null;
         }
 
 
@@ -7339,8 +7369,9 @@ class UniversalApiCrawler {
                       if (cmsMeta && cmsMeta.wordCount > (meta ? meta.wordCount : 0)) {
                         meta = cmsMeta;
                         meta.url = docType === 'privacy'
-                          ? (u.includes('privacy') && !u.includes('cms-dispatcher') ? u : `${new URL(u).origin}/terms/privacy/`)
-                          : (u.includes('terms') && !u.includes('cms-dispatcher') ? u : `${new URL(u).origin}/terms/`);
+                          ? `${new URL(u).origin}/terms/privacy/`
+                          : `${new URL(u).origin}/terms/terms-of-use/`;
+                        meta.hasCustomCanonicalUrl = true;
                       }
                     }
                   } catch { }
@@ -7367,14 +7398,19 @@ class UniversalApiCrawler {
                         if (
                           lowerDHref.includes('privacy-policy') ||
                           lowerDHref.includes('privacy_policy') ||
+                          lowerDHref.includes('privacystatement') ||
+                          lowerDHref.includes('privacy-statement') ||
                           lowerDHref.includes('website-privacy-notice') ||
                           dText === 'privacy policy' ||
+                          dText === 'privacy statement' ||
+                          dText === 'privacy notice' ||
                           dText === 'website privacy notice'
                         ) {
                           try {
                             const resolvedUrl = new URL(dHref, u).href;
                             const linkApex = this.getApexDomain(new URL(resolvedUrl).hostname);
-                            if (linkApex === targetApex && resolvedUrl !== u && !subCandidates.includes(resolvedUrl)) {
+                            const isTrustedShortener = dText === 'privacy statement' || dText === 'privacy policy';
+                            if ((linkApex === targetApex || isTrustedShortener) && resolvedUrl !== u && !subCandidates.includes(resolvedUrl)) {
                               const isMainOrigin = new URL(resolvedUrl).hostname === new URL(origin).hostname;
                               if (isMainOrigin) subCandidates.unshift(resolvedUrl);
                               else subCandidates.push(resolvedUrl);
@@ -7404,12 +7440,15 @@ class UniversalApiCrawler {
                     }
 
                     for (const subUrl of subCandidates.slice(0, 3)) {
-                      const subRes = await this.safeFetch(subUrl, { timeout: 3500, customHeaders });
+                      const subRes = await this.safeFetch(subUrl, { timeout: 6000, customHeaders });
                       if (subRes.ok && subRes.status === 200 && subRes.text && subRes.text.length > 500 && !this.isFirewallBlocked(subRes)) {
-                        const subMeta = this.extractLegalMetadata(subRes.text, defaultTitle, subUrl);
+                        const subFinalUrl = subRes.finalUrl || subUrl;
+                        const subMeta = this.extractLegalMetadata(subRes.text, defaultTitle, subFinalUrl);
                         if (subMeta && subMeta.wordCount > meta.wordCount && !this.isCssContent(subMeta.content)) {
                           meta = subMeta;
-                          u = subUrl;
+                          u = subFinalUrl;
+                          meta.url = subFinalUrl;
+                          meta.hasCustomCanonicalUrl = true;
                           meta.source = 'origin_deep_policy_live';
                           break;
                         }
@@ -7420,7 +7459,17 @@ class UniversalApiCrawler {
 
                 meta.isFirewallResilient = false;
                 meta.source = meta.source || 'origin_live';
-                meta.url = r.finalUrl || (u.startsWith('http://') && !u.includes('localhost') ? u.replace(/^http:\/\//i, 'https://') : u);
+                let resolvedFinalUrl = (meta.hasCustomCanonicalUrl && meta.url)
+                  ? meta.url
+                  : (r.finalUrl || (u.startsWith('http://') && !u.includes('localhost') ? u.replace(/^http:\/\//i, 'https://') : u));
+                if (resolvedFinalUrl.includes('frontends-legal-terms/cms-dispatcher')) {
+                  try {
+                    resolvedFinalUrl = docType === 'privacy'
+                      ? `${new URL(resolvedFinalUrl).origin}/terms/privacy/`
+                      : `${new URL(resolvedFinalUrl).origin}/terms/terms-of-use/`;
+                  } catch { }
+                }
+                meta.url = resolvedFinalUrl;
                 try {
                   meta.path = new URL(meta.url).pathname;
                 } catch { }
@@ -7641,7 +7690,8 @@ class UniversalApiCrawler {
 
         const l = url.toLowerCase();
         if (type === 'privacy') {
-          if (l.includes('nodeid=468496') || l.includes('nodeid=gx7njq4zb8mhfrnj') || l.includes('nodeid=201909010')) score += 50;
+          if (l.includes('nodeid=468496') || l.includes('nodeid=gx7njq4zb8mhfrnj') || l.includes('nodeid=201909010')) score += 95;
+          if (l.includes('privacystatement') || l.includes('privacy-statement')) score += 85;
           if (l.includes('github-privacy-statement') || l.includes('github-general-privacy-statement') || l.includes('site-policy/privacy-policies') || l.includes('site/privacy')) score += 50;
           if (l.includes('terms/privacy') || l.includes('policies/privacy') || l.includes('about/policies/privacy') || l.includes('information/privacy') || l.includes('privacy.html')) score += 45;
           if (l.includes('privacy-policy') || l.includes('privacy_policy')) score += 40;
@@ -7652,7 +7702,7 @@ class UniversalApiCrawler {
           if (l.includes('terms-of-use') || l.includes('terms-of-service')) score -= 25;
           if (l.includes('carriage')) score -= 30;
         } else {
-          if (l.includes('nodeid=508088') || l.includes('nodeid=glsbyfe9mgkkqxxm')) score += 50;
+          if (l.includes('nodeid=508088') || l.includes('nodeid=glsbyfe9mgkkqxxm')) score += 95;
           if (l.includes('github-terms-of-service') || l.includes('site-policy/github-terms') || l.includes('site/terms')) score += 50;
           if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('policies/terms') || l.includes('about/policies/terms') || l.includes('information/terms') || l.includes('loyalty/terms') || l.includes('terms-and-conditions.html') || l.includes('conditions-of-carriage')) score += 45;
           if (l.includes('terms-of-service') || l.includes('terms_of_service') || l.includes('terms-conditions') || l.includes('terms_conditions')) score += 40;
@@ -8326,14 +8376,15 @@ class UniversalApiCrawler {
     }
     const brandMatch = (html || '').match(/<span[^>]*class=["'][^"']*logo[^"']*["'][^>]*>([\s\S]*?)<\/span>/i);
     if (brandMatch) {
-      const cleanBrand = brandMatch[1].replace(/<[^>]+>/g, '').trim();
+      const cleanBrand = this.decodeHtmlEntities(brandMatch[1].replace(/<[^>]+>/g, '')).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
       if (cleanBrand.length >= 3) orgName = cleanBrand;
     }
     const footerBrand = (html || '').match(/©\s*\d{4}\s*([^.<>\n\r]+)/i);
     if (footerBrand) {
-      const cleanFb = footerBrand[1].replace(/&amp;/g, '&').replace(/All rights reserved/i, '').trim();
+      const cleanFb = this.decodeHtmlEntities(footerBrand[1]).replace(/All rights reserved/i, '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
       if (cleanFb.length >= 4) orgName = cleanFb;
     }
+    orgName = this.decodeHtmlEntities(orgName || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
     if (!orgName) {
       orgName = targetApex ? targetApex.split('.')[0].toUpperCase() : (targetHost || 'The Organization');
     }
