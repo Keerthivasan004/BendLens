@@ -340,6 +340,7 @@ class UniversalApiCrawler {
       let resolvedIps = [];
       let cnameRecords = [];
       let nsRecords = [];
+      let ptrRecords = [];
       try {
         const dns = require('dns').promises;
         const configurePublicResolver = () => {
@@ -398,6 +399,10 @@ class UniversalApiCrawler {
         }
         if (dnsRes && dnsRes[2]?.status === 'fulfilled' && Array.isArray(dnsRes[2].value)) {
           nsRecords = dnsRes[2].value;
+        }
+        if (resolvedIp) {
+          const ptrResolver = configurePublicResolver();
+          ptrRecords = await withDnsTimeout(ptrResolver.reverse(resolvedIp), 800, []);
         }
       } catch {
         // Safe non-blocking fallback
@@ -771,6 +776,24 @@ class UniversalApiCrawler {
                 ]);
                 if (Array.isArray(extraCnames) && extraCnames.length > 0) {
                   cnameRecords.push(...extraCnames);
+                }
+              } catch { }
+            }
+            if (resolvedIp && ptrRecords.length === 0) {
+              try {
+                const ptrRes = new (require('dns').promises.Resolver)();
+                if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+                  try {
+                    const sysServers = (require('dns').getServers() || []).filter(s => s !== '127.0.0.1' && s !== '::1');
+                    ptrRes.setServers(Array.from(new Set([...sysServers, '8.8.8.8', '1.1.1.1'])));
+                  } catch { }
+                }
+                const extraPtrs = await Promise.race([
+                  ptrRes.reverse(resolvedIp),
+                  new Promise((r) => setTimeout(() => r([]), 800))
+                ]);
+                if (Array.isArray(extraPtrs) && extraPtrs.length > 0) {
+                  ptrRecords.push(...extraPtrs);
                 }
               } catch { }
             }
@@ -2131,17 +2154,41 @@ class UniversalApiCrawler {
       }) || null;
 
       let primaryApiIp = null;
+      let primaryApiCnames = [];
+      let primaryApiPtrs = [];
       let primaryApiHeaders = {};
       if (primaryApiGateway) {
         try {
           const gwHost = new URL(primaryApiGateway).hostname;
           const dnsMod = require('dns');
-          const dnsLookup = await Promise.race([
-            dnsMod.promises.lookup(gwHost).catch(() => null),
-            new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+          const gwResolver = new dnsMod.promises.Resolver();
+          if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+            try {
+              const sysServers = (dnsMod.getServers() || []).filter(s => s !== '127.0.0.1' && s !== '::1');
+              gwResolver.setServers(Array.from(new Set([...sysServers, '8.8.8.8', '1.1.1.1', '1.0.0.1', '8.8.4.4'])));
+            } catch {
+              try { gwResolver.setServers(['8.8.8.8', '1.1.1.1']); } catch { }
+            }
+          }
+          const [dnsLookup, gwCnames] = await Promise.all([
+            Promise.race([
+              dnsMod.promises.lookup(gwHost).catch(() => null),
+              new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+            ]),
+            Promise.race([
+              gwResolver.resolveCname(gwHost).catch(() => []),
+              new Promise((resolve) => setTimeout(() => resolve([]), 1200))
+            ])
           ]);
           if (dnsLookup && dnsLookup.address) {
             primaryApiIp = dnsLookup.address;
+            primaryApiPtrs = await Promise.race([
+              gwResolver.reverse(primaryApiIp).catch(() => []),
+              new Promise((resolve) => setTimeout(() => resolve([]), 900))
+            ]);
+          }
+          if (Array.isArray(gwCnames) && gwCnames.length > 0) {
+            primaryApiCnames = gwCnames;
           }
         } catch { }
       }
@@ -2713,11 +2760,14 @@ class UniversalApiCrawler {
         resolvedIps,
         cnameRecords,
         nsRecords,
+        ptrRecords,
         html,
         headers: initRes?.headers || {},
         backendHeaders: backendProbeHeaders,
         primaryApiGateway,
         primaryApiIp,
+        primaryApiCnames,
+        primaryApiPtrs,
         primaryApiHeaders,
         scriptUrls: Array.from(visitedUrls),
         scriptContents,
@@ -3350,6 +3400,7 @@ class UniversalApiCrawler {
     cnameRecords = [],
     cnames: cnamesInput = [],
     nsRecords = [],
+    ptrRecords = [],
     html = '',
     backendDomains = new Set()
   }) {
@@ -3365,18 +3416,19 @@ class UniversalApiCrawler {
     const viaHeader = headersMap['via'] || '';
     const cnames = [...(cnameRecords || []), ...(cnamesInput || [])].map(c => String(c).toLowerCase());
     const nsList = (nsRecords || []).map(n => String(n).toLowerCase());
+    const ptrs = (ptrRecords || []).map(p => String(p).toLowerCase());
 
     const detected = [];
 
-    // 1. Cloudflare (Edge CDN & Anycast DDoS Shield)
+    // 1. Cloudflare (Edge CDN & Anycast DDoS Shield) — verified via HTTP headers, CNAME, or Anycast IP (never NS-only)
     const isCloudflare = Boolean(
       headersMap['cf-ray'] || headersMap['cf-cache-status'] || serverHeader.includes('cloudflare') ||
       headersMap['cf-apo-via'] || headersMap['cf-ipcountry'] ||
       cnames.some(c => c.includes('cloudflare')) ||
-      nsList.some(ns => ns.includes('cloudflare.com')) ||
       [
         '104.16.0.0/12', '172.64.0.0/13', '162.158.0.0/15', '108.162.192.0/18',
-        '198.41.128.0/17', '173.245.48.0/20', '103.21.244.0/22', '141.101.64.0/18'
+        '198.41.128.0/17', '173.245.48.0/20', '103.21.244.0/22', '141.101.64.0/18',
+        '188.114.96.0/20', '190.93.240.0/20'
       ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)))
     );
     if (isCloudflare) {
@@ -3387,7 +3439,7 @@ class UniversalApiCrawler {
         code: 'cloudflare',
         category: 'Global Edge & Security Cloud',
         role: 'edge_cdn',
-        services: ['Cloudflare Anycast CDN & DDoS Shield', 'Cloudflare Edge Workers / Pages'],
+        services: ['Cloudflare Anycast CDN & DDoS Shield', 'Cloudflare Edge Network'],
         region: pop ? `Edge POP: ${pop}` : undefined,
         evidence: [
           headersMap['cf-ray']
@@ -3398,14 +3450,17 @@ class UniversalApiCrawler {
       });
     }
 
-    // 2. Microsoft Azure
+    // 2. Microsoft Azure — verified via HTTP headers, platform domain, CNAME, Reverse DNS (PTR), or IP CIDR (never NS-only)
+    const matchingAzureCname = cnames.find(c => c.includes('azure') || c.includes('trafficmanager.net') || c.includes('azurefd.net') || c.includes('azurestaticapps.net') || c.includes('azurecontainerapps.io'));
+    const matchingAzurePtr = ptrs.find(p => p.includes('.azure.com') || p.includes('.azurewebsites.net') || p.includes('.azurecontainerapps.io') || p.includes('.cloudapp.net'));
     const hasAzureHeaderOrDomain = Boolean(
       headersMap['x-azure-ref'] || headersMap['x-azure-fdid'] || headersMap['x-azure-ref-originshield'] ||
       headersMap['x-ms-request-id'] || headersMap['x-ms-version'] || headersMap['x-ms-blob-type'] ||
       headersMap['x-msedge-ref'] || serverHeader.includes('azure') || serverHeader.includes('microsoft-iis') ||
       lowerOrigin.includes('.azurewebsites.net') || lowerOrigin.includes('.azureedge.net') ||
       lowerOrigin.includes('.azurestaticapps.net') || lowerOrigin.includes('.cloudapp.azure.com') ||
-      cnames.some(c => c.includes('azure') || c.includes('trafficmanager.net') || c.includes('azurefd.net') || c.includes('azurestaticapps.net'))
+      lowerOrigin.includes('.azurecontainerapps.io') ||
+      matchingAzureCname || matchingAzurePtr
     );
     const hasAzureIp = [
       '4.144.0.0/12', '4.160.0.0/11', '4.192.0.0/10',
@@ -3417,31 +3472,41 @@ class UniversalApiCrawler {
       '104.40.0.0/13', '104.208.0.0/13', '137.116.0.0/15', '138.91.0.0/16', '150.171.0.0/16', '157.54.0.0/15',
       '168.61.0.0/15', '172.160.0.0/11', '172.192.0.0/12', '172.208.0.0/12', '191.232.0.0/13'
     ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
-    const hasAzureNs = nsList.some(ns => ns.includes('azure-dns'));
-    const isAzure = hasAzureHeaderOrDomain || hasAzureIp || hasAzureNs;
+    const isAzure = hasAzureHeaderOrDomain || hasAzureIp;
     if (isAzure) {
       const services = [];
       if (headersMap['x-azure-ref'] || headersMap['x-azure-fdid']) services.push('Azure Front Door');
+      if (matchingAzureCname?.includes('azurecontainerapps.io') || lowerOrigin.includes('azurecontainerapps.io')) services.push('Azure Container Apps');
+      if (matchingAzureCname?.includes('azurestaticapps.net') || lowerOrigin.includes('azurestaticapps.net')) services.push('Azure Static Web Apps');
       if (headersMap['x-ms-blob-type'] || headersMap['x-ms-version']) services.push('Azure Blob Storage');
       if (headersMap['x-msedge-ref']) services.push('Azure Edge CDN');
       if (services.length === 0) services.push('Azure App Service / Cloud VMs');
+      let azureRegion;
+      if (matchingAzureCname) {
+        const regMatch = matchingAzureCname.match(/\.([a-z0-9-]+)\.azurecontainerapps\.io/i);
+        if (regMatch) azureRegion = `Region: ${regMatch[1]}`;
+      }
+      const azureEvidence = [];
+      if (matchingAzureCname) azureEvidence.push(`DNS CNAME: ${matchingAzureCname}`);
+      if (matchingAzurePtr) azureEvidence.push(`Reverse DNS: ${matchingAzurePtr}`);
+      if (headersMap['x-azure-ref']) azureEvidence.push('HTTP Header: x-azure-ref');
+      if (headersMap['x-ms-request-id']) azureEvidence.push('HTTP Header: x-ms-request-id');
+      if (hasAzureIp && allIps.length > 0) azureEvidence.push(`IP Subnet: ${resolvedIp || allIps[0]} (Microsoft Azure)`);
+      if (azureEvidence.length === 0) azureEvidence.push('Microsoft Azure Cloud Infrastructure');
       detected.push({
         name: 'Microsoft Azure',
         code: 'azure',
         category: 'Hyperscale Cloud (IaaS/PaaS)',
         role: 'primary',
-        signalStrength: hasAzureHeaderOrDomain ? 3 : (hasAzureIp ? 2 : 1),
+        signalStrength: hasAzureHeaderOrDomain ? 3 : 2,
         services,
-        evidence: [
-          headersMap['x-azure-ref']
-            ? `HTTP Header: x-azure-ref`
-            : (headersMap['x-ms-request-id'] ? 'HTTP Header: x-ms-request-id' : `IP Subnet: ${resolvedIp || allIps[0]} (Microsoft Azure)`)
-        ],
+        region: azureRegion,
+        evidence: azureEvidence,
         badgeColor: 'sky'
       });
     }
 
-    // 3. Amazon Web Services (AWS)
+    // 3. Amazon Web Services (AWS) — verified via HTTP headers, CNAME, Reverse DNS (PTR), or AWS IP CIDR (never NS-only or unrelated S3 asset links)
     const hasAwsIp = [
       '3.0.0.0/9', '13.32.0.0/11', '13.126.0.0/15', '13.224.0.0/12', '13.248.0.0/14',
       '15.176.0.0/12', '16.0.0.0/10', '18.64.0.0/10', '18.128.0.0/9',
@@ -3453,6 +3518,7 @@ class UniversalApiCrawler {
       '143.204.0.0/16', '150.222.0.0/16', '184.194.0.0/16'
     ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
 
+    const matchingAwsPtr = ptrs.find(p => p.includes('.amazonaws.com') || p.includes('.cloudfront.net') || p.includes('.awsglobalaccelerator.com'));
     const hasAwsHeaderOrDomain = Boolean(
       lowerOrigin.includes('amazon.com') || lowerOrigin.includes('aws.amazon') || lowerHost.includes('amazon.com') ||
       headersMap['x-amz-cf-id'] || headersMap['x-amz-request-id'] || headersMap['x-amz-id-2'] ||
@@ -3460,20 +3526,17 @@ class UniversalApiCrawler {
       headersMap['x-lambda-id'] ||
       serverHeader.includes('amazons3') || serverHeader.includes('cloudfront') || serverHeader.includes('awselb') ||
       viaHeader.includes('cloudfront') || headersMap['x-cache']?.includes('cloudfront') ||
-      cnames.some(c => c.includes('cloudfront.net') || c.includes('amazonaws.com') || c.includes('elasticbeanstalk.com'))
+      cnames.some(c => c.includes('cloudfront.net') || c.includes('amazonaws.com') || c.includes('elasticbeanstalk.com')) ||
+      matchingAwsPtr
     );
-    const hasAwsNs = nsList.some(ns => ns.includes('awsdns'));
-    const isAws = Boolean(
-      hasAwsHeaderOrDomain ||
-      Array.from(backendDomains).some(d => d.includes('amazonaws.com')) ||
-      hasAwsNs ||
-      hasAwsIp
-    );
+    const isAws = Boolean(hasAwsHeaderOrDomain || hasAwsIp);
     if (isAws) {
       const services = [];
-      if (headersMap['x-amz-cf-id'] || serverHeader.includes('cloudfront') || viaHeader.includes('cloudfront') || cnames.some(c => c.includes('cloudfront.net'))) services.push('AWS CloudFront (CDN)');
+      if (headersMap['x-amz-cf-id'] || serverHeader.includes('cloudfront') || viaHeader.includes('cloudfront') || cnames.some(c => c.includes('cloudfront.net')) || matchingAwsPtr?.includes('.cloudfront.net')) services.push('AWS CloudFront (CDN)');
       if (serverHeader.includes('amazons3') || headersMap['x-amz-request-id']) services.push('Amazon S3 Storage');
       if (headersMap['x-lambda-id']) services.push('AWS Lambda Serverless Compute');
+      if (matchingAwsPtr?.includes('.compute.amazonaws.com')) services.push('AWS EC2 Compute Instance');
+      if (matchingAwsPtr?.includes('.awsglobalaccelerator.com')) services.push('AWS Global Accelerator');
       if (headersMap['x-amzn-trace-id'] || serverHeader.includes('awselb') || cnames.some(c => c.includes('elb.amazonaws.com'))) services.push('Application Load Balancer (ALB / ELB)');
       if (cnames.some(c => c.includes('ecs') || c.includes('fargate'))) services.push('AWS ECS / Fargate Container Service');
       if (nsList.some(ns => ns.includes('awsdns'))) services.push('AWS Route 53 (Managed DNS)');
@@ -3484,6 +3547,10 @@ class UniversalApiCrawler {
       if (services.length === 0) services.push('AWS EC2 / Cloud Compute');
 
       let awsRegion = headersMap['x-amz-cf-pop'] ? `POP: ${headersMap['x-amz-cf-pop']}` : (headersMap['x-wf-region'] ? `Region: ${headersMap['x-wf-region']}` : undefined);
+      if (!awsRegion && matchingAwsPtr) {
+        const ptrReg = matchingAwsPtr.match(/\.([a-z]{2}-[a-z]+-\d+)\.compute\.amazonaws\.com/i);
+        if (ptrReg) awsRegion = `Region: ${ptrReg[1]}`;
+      }
       if (!awsRegion) {
         const elbCname = cnames.find(c => c.includes('.elb.amazonaws.com'));
         if (elbCname) {
@@ -3495,6 +3562,7 @@ class UniversalApiCrawler {
       const awsEvidence = [];
       const matchingCname = cnames.find(c => c.includes('amazonaws.com') || c.includes('cloudfront.net'));
       if (matchingCname) awsEvidence.push(`DNS CNAME: ${matchingCname}`);
+      if (matchingAwsPtr) awsEvidence.push(`Reverse DNS: ${matchingAwsPtr}`);
       const matchingNs = nsList.find(ns => ns.includes('awsdns'));
       if (matchingNs) awsEvidence.push(`DNS Nameserver: Route 53 (${matchingNs})`);
       if (headersMap['x-amz-cf-id']) awsEvidence.push('HTTP Header: x-amz-cf-id (CloudFront)');
@@ -3513,7 +3581,7 @@ class UniversalApiCrawler {
         code: 'aws',
         category: 'Hyperscale Cloud (IaaS/PaaS)',
         role: 'primary',
-        signalStrength: hasAwsHeaderOrDomain ? 3 : (hasAwsIp ? 2 : 1),
+        signalStrength: hasAwsHeaderOrDomain ? 3 : 2,
         services,
         region: awsRegion,
         evidence: awsEvidence,
@@ -3522,12 +3590,14 @@ class UniversalApiCrawler {
     }
 
     // 4. Google Cloud Platform (GCP)
+    const matchingGcpPtr = ptrs.find(p => p.includes('.googleusercontent.com') || p.includes('.1e100.net'));
     const hasGcpHeaderOrDomain = Boolean(
       headersMap['x-cloud-trace-context'] || headersMap['x-goog-generation'] || headersMap['x-goog-metageneration'] ||
       headersMap['x-guploader-uploadid'] || serverHeader.includes('google frontend') || serverHeader.includes('gfe') ||
       serverHeader === 'gws' || serverHeader === 'ghs' || viaHeader.includes('google') ||
       lowerOrigin.includes('.run.app') || lowerOrigin.includes('.appspot.com') || lowerOrigin.includes('.web.app') ||
-      lowerOrigin.includes('.firebaseapp.com') || cnames.some(c => c.includes('googlehosted.com'))
+      lowerOrigin.includes('.firebaseapp.com') || cnames.some(c => c.includes('googlehosted.com')) ||
+      matchingGcpPtr
     );
     const hasGcpIp = [
       '34.64.0.0/10', '35.184.0.0/13', '35.208.0.0/12', '35.240.0.0/13',
@@ -3540,7 +3610,14 @@ class UniversalApiCrawler {
       if (lowerOrigin.includes('.appspot.com')) services.push('Google App Engine');
       if (lowerOrigin.includes('.web.app') || lowerOrigin.includes('.firebaseapp.com')) services.push('Firebase Hosting');
       if (headersMap['x-goog-generation'] || headersMap['x-guploader-uploadid']) services.push('Google Cloud Storage (GCS)');
+      if (viaHeader.includes('google')) services.push('Google Cloud Load Balancing / GFE');
       if (services.length === 0) services.push('Google Cloud Infrastructure');
+      const gcpEvidence = [];
+      if (headersMap['x-cloud-trace-context']) gcpEvidence.push('HTTP Header: x-cloud-trace-context');
+      if (viaHeader.includes('google')) gcpEvidence.push(`Via Header: ${headersMap['via']} (Google Cloud)`);
+      if (matchingGcpPtr) gcpEvidence.push(`Reverse DNS: ${matchingGcpPtr}`);
+      if (hasGcpIp && allIps.length > 0) gcpEvidence.push(`IP Subnet: ${resolvedIp || allIps[0]} (Google Cloud)`);
+      if (gcpEvidence.length === 0) gcpEvidence.push(serverHeader && (serverHeader.includes('gfe') || serverHeader === 'gws' || serverHeader === 'ghs' || serverHeader.includes('google')) ? `Server: ${serverHeader}` : `Domain: ${lowerOrigin}`);
       detected.push({
         name: 'Google Cloud Platform (GCP)',
         code: 'gcp',
@@ -3548,11 +3625,7 @@ class UniversalApiCrawler {
         role: 'primary',
         signalStrength: hasGcpHeaderOrDomain ? 3 : 2,
         services,
-        evidence: [
-          headersMap['x-cloud-trace-context']
-            ? 'HTTP Header: x-cloud-trace-context'
-            : (serverHeader ? `Server: ${serverHeader}` : (resolvedIp ? `IP Subnet: ${resolvedIp} (Google Cloud)` : `Domain: ${lowerOrigin}`))
-        ],
+        evidence: gcpEvidence,
         badgeColor: 'blue'
       });
     }
@@ -3639,14 +3712,16 @@ class UniversalApiCrawler {
 
     // 7b. Webflow Cloud (AWS Infrastructure)
     const hasWebflowIp = allIps.some(ipAddr => this.matchCidr(ipAddr, '198.202.211.0/24'));
+    const matchingWebflowCname = cnames.find(c => c.includes('webflow.com') || c.includes('webflow.io'));
     const hasWebflowHeaderOrDomain = Boolean(
       lowerOrigin.includes('.webflow.io') ||
-      cnames.some(c => c.includes('webflow.com') || c.includes('webflow.io')) ||
+      matchingWebflowCname ||
       (headersMap['x-wf-region'] && !lowerHost.endsWith('webflow.com'))
     );
     const isWebflowCloud = hasWebflowHeaderOrDomain || hasWebflowIp;
     if (isWebflowCloud) {
       const wfEv = [];
+      if (matchingWebflowCname) wfEv.push(`DNS CNAME: ${matchingWebflowCname}`);
       if (headersMap['x-wf-region']) wfEv.push(`HTTP Header: x-wf-region (${headersMap['x-wf-region']})`);
       if (headersMap['x-lambda-id']) wfEv.push('HTTP Header: x-lambda-id (AWS Lambda)');
       if (hasWebflowIp) wfEv.push(`IP Subnet: ${resolvedIp || allIps[0]} (Webflow Cloud / AWS)`);
@@ -3661,6 +3736,85 @@ class UniversalApiCrawler {
         region: headersMap['x-wf-region'] ? `Region: ${headersMap['x-wf-region']}` : undefined,
         evidence: wfEv,
         badgeColor: 'indigo'
+      });
+    }
+
+    // 7c. Wix Cloud
+    const matchingWixCname = cnames.find(c => c.includes('wixdns.net') || c.includes('wixsite.com'));
+    if (headersMap['x-wix-request-id'] || matchingWixCname || lowerOrigin.includes('.wixsite.com')) {
+      const wixEv = [];
+      if (headersMap['x-wix-request-id']) wixEv.push('HTTP Header: x-wix-request-id');
+      if (matchingWixCname) wixEv.push(`DNS CNAME: ${matchingWixCname}`);
+      if (wixEv.length === 0) wixEv.push('Wix Managed Cloud');
+      detected.push({
+        name: 'Wix Cloud',
+        code: 'wix',
+        category: 'Managed Web Experience Cloud',
+        role: 'primary',
+        signalStrength: 4,
+        services: ['Wix Multi-Cloud Infrastructure', 'Wix Edge Delivery'],
+        evidence: wixEv,
+        badgeColor: 'indigo'
+      });
+    }
+
+    // 7d. Framer Cloud (AWS)
+    const matchingFramerPtr = ptrs.find(p => p.includes('framer.app') || p.includes('framer.website'));
+    const hasFramerIp = allIps.some(ipAddr => this.matchCidr(ipAddr, '31.43.160.0/22'));
+    if (serverHeader.startsWith('framer/') || matchingFramerPtr || cnames.some(c => c.includes('framer.website') || c.includes('framer.app')) || hasFramerIp) {
+      const st = headersMap['server-timing'] || '';
+      const stReg = st.match(/region;desc="([^"]+)"/i);
+      const frEv = [];
+      if (serverHeader.startsWith('framer/')) frEv.push(`Server Header: ${headersMap['server']}`);
+      if (matchingFramerPtr) frEv.push(`Reverse DNS: ${matchingFramerPtr}`);
+      if (hasFramerIp && allIps.length > 0) frEv.push(`IP Subnet: ${allIps[0]} (Framer Cloud / AWS)`);
+      detected.push({
+        name: 'Framer Cloud (AWS)',
+        code: 'framer',
+        category: 'Managed Web Experience Cloud (AWS Infrastructure)',
+        role: 'primary',
+        signalStrength: 4,
+        services: ['Framer Managed Edge (AWS)', 'Framer SSG / CloudFront'],
+        region: stReg ? `Region: ${stReg[1]}` : undefined,
+        evidence: frEv,
+        badgeColor: 'violet'
+      });
+    }
+
+    // 7e. Squarespace Cloud
+    const hasSquarespaceIp = ['198.49.23.0/24', '198.185.159.0/24'].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
+    const hasSquarespaceHeaderOrDomain = Boolean(
+      headersMap['x-squarespace-renderer'] || serverHeader.includes('squarespace') || cnames.some(c => c.includes('squarespace.com'))
+    );
+    if (hasSquarespaceHeaderOrDomain || hasSquarespaceIp) {
+      detected.push({
+        name: 'Squarespace Cloud',
+        code: 'squarespace',
+        category: 'Managed Web Experience Cloud',
+        role: 'primary',
+        signalStrength: hasSquarespaceHeaderOrDomain ? 4 : 2,
+        services: ['Squarespace Managed Hosting', 'Squarespace Edge CDN'],
+        evidence: [hasSquarespaceHeaderOrDomain ? 'HTTP Header / CNAME: Squarespace' : `IP Subnet: ${resolvedIp || allIps[0]} (Squarespace)`],
+        badgeColor: 'slate'
+      });
+    }
+
+    // 7f. Shopify Cloud (GCP)
+    const hasShopifyIp = allIps.some(ipAddr => this.matchCidr(ipAddr, '23.227.38.0/24'));
+    const hasShopifyHeaderOrDomain = Boolean(
+      headersMap['x-shopid'] || headersMap['x-shopify-stage'] || headersMap['powered-by']?.includes('shopify') ||
+      cnames.some(c => c.includes('myshopify.com'))
+    );
+    if (hasShopifyHeaderOrDomain || hasShopifyIp) {
+      detected.push({
+        name: 'Shopify Cloud (GCP)',
+        code: 'shopify',
+        category: 'Global E-Commerce Cloud (Google Cloud Infrastructure)',
+        role: 'primary',
+        signalStrength: hasShopifyHeaderOrDomain ? 4 : 2,
+        services: ['Shopify Storefront Cloud (GCP)', 'Shopify Global Edge'],
+        evidence: [headersMap['x-shopid'] ? 'HTTP Header: x-shopid' : (headersMap['x-shopify-stage'] ? 'HTTP Header: x-shopify-stage' : `IP Subnet: ${resolvedIp || allIps[0]} (Shopify)`)],
+        badgeColor: 'emerald'
       });
     }
 
@@ -3748,53 +3902,93 @@ class UniversalApiCrawler {
     }
 
     // 13. Fastly
-    if (headersMap['x-fastly-request-id'] || serverHeader.includes('fastly') || serverHeader.includes('artisan') || cnames.some(c => c.includes('fastly.net'))) {
+    const matchingFastlyCname = cnames.find(c => c.includes('fastly.net') || c.includes('fastlylb.net'));
+    const matchingFastlyPtr = ptrs.find(p => p.includes('fastly.net'));
+    const hasFastlyIp = ['151.101.0.0/16', '199.232.0.0/16'].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)));
+    const fastlyServedBy = headersMap['x-served-by'] || '';
+    const hasFastlyServedBy = /^cache-[a-z0-9-]+-[a-z]{3}$/i.test(fastlyServedBy);
+    if (headersMap['x-fastly-request-id'] || headersMap['x-fastly-cache-status'] || headersMap['fastly-restarts'] || hasFastlyServedBy || serverHeader.includes('fastly') || serverHeader.includes('artisan') || matchingFastlyCname || matchingFastlyPtr || hasFastlyIp) {
+      const fastlyPopMatch = fastlyServedBy.match(/-([a-z]{3})$/i);
+      const fastlyEv = [];
+      if (headersMap['x-fastly-request-id']) fastlyEv.push('HTTP Header: x-fastly-request-id');
+      if (headersMap['x-fastly-cache-status']) fastlyEv.push(`HTTP Header: x-fastly-cache-status (${headersMap['x-fastly-cache-status']})`);
+      if (hasFastlyServedBy) fastlyEv.push(`HTTP Header: x-served-by (${fastlyServedBy})`);
+      if (matchingFastlyCname) fastlyEv.push(`DNS CNAME: ${matchingFastlyCname}`);
+      if (matchingFastlyPtr) fastlyEv.push(`Reverse DNS: ${matchingFastlyPtr}`);
+      if (hasFastlyIp && allIps.length > 0 && fastlyEv.length === 0) fastlyEv.push(`IP Subnet: ${allIps[0]} (Fastly Anycast)`);
+      if (fastlyEv.length === 0) fastlyEv.push('Fastly Edge CDN');
       detected.push({
         name: 'Fastly',
         code: 'fastly',
         category: 'Programmable Edge Cloud & CDN',
         role: 'edge_cdn',
-        services: ['Fastly Edge Cloud & Compute@Edge'],
-        evidence: [headersMap['x-fastly-request-id'] ? 'HTTP Header: x-fastly-request-id' : 'Server: fastly'],
+        services: ['Fastly Edge Cloud & CDN'],
+        region: fastlyPopMatch ? `Edge POP: ${fastlyPopMatch[1].toUpperCase()}` : undefined,
+        evidence: fastlyEv,
         badgeColor: 'rose'
       });
     }
 
     // 14. Akamai
-    if (headersMap['x-akamai-transformed'] || serverHeader.includes('akamaighost') || headersMap['akamai-grn'] || cnames.some(c => c.includes('akamaiedge.net') || c.includes('edgekey.net'))) {
+    const matchingAkamaiCname = cnames.find(c => c.includes('akamaiedge.net') || c.includes('edgekey.net') || c.includes('edgesuite.net') || c.includes('akamai.net'));
+    const matchingAkamaiPtr = ptrs.find(p => p.includes('akamaitechnologies.com') || p.includes('akamai.net'));
+    if (headersMap['x-akamai-transformed'] || headersMap['akamai-request-bc'] || headersMap['x-akamai-request-id'] || headersMap['x-akamai-session-info'] || serverHeader.includes('akamaighost') || headersMap['akamai-grn'] || matchingAkamaiCname || matchingAkamaiPtr) {
+      const akamaiEv = [];
+      if (headersMap['akamai-request-bc']) akamaiEv.push('HTTP Header: akamai-request-bc');
+      if (headersMap['x-akamai-transformed']) akamaiEv.push('HTTP Header: x-akamai-transformed');
+      if (headersMap['akamai-grn']) akamaiEv.push('HTTP Header: akamai-grn');
+      if (matchingAkamaiCname) akamaiEv.push(`DNS CNAME: ${matchingAkamaiCname}`);
+      if (matchingAkamaiPtr) akamaiEv.push(`Reverse DNS: ${matchingAkamaiPtr}`);
+      if (akamaiEv.length === 0) akamaiEv.push('Server: AkamaiGHost');
       detected.push({
         name: 'Akamai Technologies',
         code: 'akamai',
         category: 'Enterprise Edge Cloud & CDN',
         role: 'edge_cdn',
         services: ['Akamai Intelligent Edge Network'],
-        evidence: [headersMap['x-akamai-transformed'] ? 'HTTP Header: x-akamai-transformed' : 'Server: AkamaiGHost'],
+        evidence: akamaiEv,
         badgeColor: 'cyan'
       });
     }
 
-    // 15. GitHub Pages
-    const hasGithubHeaderOrDomain = Boolean(
-      headersMap['x-github-request-id'] || lowerOrigin.includes('.github.io') || cnames.some(c => c.includes('github.io'))
-    );
-    if (hasGithubHeaderOrDomain || allIps.some(ipAddr => this.matchCidr(ipAddr, '185.199.108.0/22'))) {
+    // 15. GitHub Cloud / GitHub Pages
+    const isGitHubMain = serverHeader === 'github.com' || Boolean(headersMap['x-github-edge-region']) || lowerHost === 'github.com' || lowerHost.endsWith('.github.com');
+    const hasGithubPagesDomain = Boolean(lowerOrigin.includes('.github.io') || cnames.some(c => c.includes('github.io')));
+    const hasGithubPagesIp = allIps.some(ipAddr => this.matchCidr(ipAddr, '185.199.108.0/22'));
+    if (isGitHubMain) {
+      detected.push({
+        name: 'GitHub Cloud Infrastructure',
+        code: 'github_cloud',
+        category: 'GitHub Enterprise Cloud & Edge Infrastructure',
+        role: 'primary',
+        signalStrength: 4,
+        services: ['GitHub Edge & Application Infrastructure (Microsoft Azure)'],
+        region: headersMap['x-github-edge-region'] ? `Region: ${headersMap['x-github-edge-region']}` : undefined,
+        evidence: [
+          headersMap['x-github-request-id'] ? 'HTTP Header: x-github-request-id' : 'Server: github.com',
+          ...(headersMap['x-github-edge-region'] ? [`Edge Region: ${headersMap['x-github-edge-region']}`] : [])
+        ],
+        badgeColor: 'slate'
+      });
+    } else if (hasGithubPagesDomain || hasGithubPagesIp || headersMap['x-github-request-id']) {
       detected.push({
         name: 'GitHub Pages',
         code: 'github_pages',
         category: 'Static Edge Web Infrastructure',
         role: 'primary',
-        signalStrength: hasGithubHeaderOrDomain ? 4 : 2,
+        signalStrength: (hasGithubPagesDomain || headersMap['x-github-request-id']) ? 4 : 2,
         services: ['GitHub Pages Static Edge Infrastructure'],
-        evidence: [headersMap['x-github-request-id'] ? 'HTTP Header: x-github-request-id' : 'Domain: github.io'],
+        evidence: [headersMap['x-github-request-id'] ? 'HTTP Header: x-github-request-id' : 'Domain / IP: github.io'],
         badgeColor: 'slate'
       });
     }
 
     // 16. Hetzner Online / Cloud
+    const matchingHetznerPtr = ptrs.find(p => p.includes('your-server.de') || p.includes('hetzner.'));
     const isHetzner = Boolean(
       lowerOrigin.includes('hetzner.com') || lowerOrigin.includes('your-server.de') || lowerHost.includes('hetzner') ||
       cnames.some(c => c.includes('hetzner.com') || c.includes('your-server.de') || c.includes('hetzner-status.de')) ||
-      nsList.some(ns => ns.includes('hetzner.com') || ns.includes('hetzner.de')) ||
+      matchingHetznerPtr ||
       [
         '213.133.0.0/16', '88.198.0.0/16', '144.76.0.0/16', '78.46.0.0/15', '94.130.0.0/16',
         '159.69.0.0/16', '168.119.0.0/16', '116.202.0.0/16', '116.203.0.0/16', '128.140.0.0/16',
@@ -3807,17 +4001,19 @@ class UniversalApiCrawler {
         code: 'hetzner',
         category: 'High-Performance European Cloud & Dedicated VPS',
         role: 'primary',
+        signalStrength: matchingHetznerPtr ? 3 : 2,
         services: ['Hetzner Cloud VPS / Dedicated Server', 'Hetzner Robot Network'],
-        evidence: [cnames.find(c => c.includes('hetzner')) ? `DNS CNAME: ${cnames.find(c => c.includes('hetzner'))}` : `IP Range: ${resolvedIp || allIps[0]} (Hetzner Online)`],
+        evidence: [matchingHetznerPtr ? `Reverse DNS: ${matchingHetznerPtr}` : (cnames.find(c => c.includes('hetzner')) ? `DNS CNAME: ${cnames.find(c => c.includes('hetzner'))}` : `IP Range: ${resolvedIp || allIps[0]} (Hetzner Online)`)],
         badgeColor: 'rose'
       });
     }
 
     // 17. OVHcloud
+    const matchingOvhPtr = ptrs.find(p => p.includes('ovh.net') || p.includes('ovhcloud.com') || p.includes('kimsufi.com'));
     const isOvh = Boolean(
       lowerOrigin.includes('ovh.net') || lowerOrigin.includes('ovhcloud.com') || lowerOrigin.includes('kimsufi.com') ||
       cnames.some(c => c.includes('ovh.net') || c.includes('ovhcloud.com') || c.includes('kimsufi.com') || c.includes('soyoustart.com')) ||
-      nsList.some(ns => ns.includes('ovh.net')) ||
+      matchingOvhPtr ||
       [
         '51.254.0.0/15', '54.36.0.0/15', '147.135.0.0/16', '198.245.48.0/20', '198.27.64.0/18', '198.50.128.0/17'
       ].some(cidr => allIps.some(ipAddr => this.matchCidr(ipAddr, cidr)))
@@ -3828,16 +4024,19 @@ class UniversalApiCrawler {
         code: 'ovh',
         category: 'European Hyperscale Cloud & Dedicated Infrastructure',
         role: 'primary',
+        signalStrength: matchingOvhPtr ? 3 : 2,
         services: ['OVHcloud Public Cloud / VPS', 'OVH Global Backbone Network'],
-        evidence: [cnames.find(c => c.includes('ovh')) ? `DNS CNAME: ${cnames.find(c => c.includes('ovh'))}` : `IP Range: ${resolvedIp || allIps[0]} (OVHcloud)`],
+        evidence: [matchingOvhPtr ? `Reverse DNS: ${matchingOvhPtr}` : (cnames.find(c => c.includes('ovh')) ? `DNS CNAME: ${cnames.find(c => c.includes('ovh'))}` : `IP Range: ${resolvedIp || allIps[0]} (OVHcloud)`)],
         badgeColor: 'indigo'
       });
     }
 
     // 18. Linode / Akamai Connected Cloud
+    const matchingLinodePtr = ptrs.find(p => p.includes('linode.com') || p.includes('linodeusercontent.com'));
     const isLinode = Boolean(
       lowerOrigin.includes('.linode.com') || lowerOrigin.includes('.linodeusercontent.com') ||
       cnames.some(c => c.includes('linode.com') || c.includes('linodeusercontent.com') || c.includes('ip.linode.com')) ||
+      matchingLinodePtr ||
       [
         '139.162.0.0/16', '172.104.0.0/15', '173.255.192.0/18', '198.58.96.0/19',
         '45.33.0.0/17', '45.56.64.0/18', '45.79.0.0/16', '50.116.0.0/18'
@@ -3849,8 +4048,9 @@ class UniversalApiCrawler {
         code: 'linode',
         category: 'Developer Cloud Infrastructure',
         role: 'primary',
+        signalStrength: matchingLinodePtr ? 3 : 2,
         services: ['Linode Compute Instances (VPS)', 'Linode NodeBalancers / Object Storage'],
-        evidence: [cnames.find(c => c.includes('linode')) ? `DNS CNAME: ${cnames.find(c => c.includes('linode'))}` : `IP Range: ${resolvedIp || allIps[0]} (Linode)`],
+        evidence: [matchingLinodePtr ? `Reverse DNS: ${matchingLinodePtr}` : (cnames.find(c => c.includes('linode')) ? `DNS CNAME: ${cnames.find(c => c.includes('linode'))}` : `IP Range: ${resolvedIp || allIps[0]} (Linode)`)],
         badgeColor: 'teal'
       });
     }
@@ -4136,6 +4336,8 @@ class UniversalApiCrawler {
     originHeaders = {},
     primaryApiGateway = null,
     primaryApiIp = null,
+    primaryApiCnames = [],
+    primaryApiPtrs = [],
     primaryApiHeaders = {},
     frontendCloudProvider = null,
     serverRuntime = '',
@@ -4145,12 +4347,14 @@ class UniversalApiCrawler {
     frameworksDetected = new Set()
   }) {
     // 0. Primary Dedicated API Gateway Verification (Highest Fidelity)
-    if (primaryApiGateway && (primaryApiIp || Object.keys(primaryApiHeaders || {}).length > 0)) {
+    if (primaryApiGateway && (primaryApiIp || (primaryApiCnames && primaryApiCnames.length > 0) || Object.keys(primaryApiHeaders || {}).length > 0)) {
       try {
         const gwHost = new URL(primaryApiGateway).hostname;
         const apiGwCloud = this.detectCloudProvider({
           hostname: gwHost,
           ip: primaryApiIp,
+          cnameRecords: primaryApiCnames || [],
+          ptrRecords: primaryApiPtrs || [],
           headers: primaryApiHeaders || {},
           origin: primaryApiGateway
         });
@@ -4163,6 +4367,7 @@ class UniversalApiCrawler {
             category: apiGwCloud.category || 'API Gateway & Cloud Infrastructure',
             role: 'backend_compute',
             services: apiGwCloud.services || ['Cloud Compute / API Gateway'],
+            region: apiGwCloud.region,
             evidence: [
               `API Gateway: ${gwHost}${primaryApiIp ? ` (IP: ${primaryApiIp})` : ''}`,
               ...(apiGwCloud.evidence || [])
@@ -4719,15 +4924,41 @@ class UniversalApiCrawler {
     }
     if (feCode === 'cloudflare') {
       return {
-        name: 'Cloudflare Workers (V8 Serverless)',
-        code: 'cloudflare',
-        category: 'Global Edge Compute & Microservices',
+        name: 'Origin Shielded via Cloudflare',
+        code: 'cloudflare_proxy',
+        category: 'Origin Server Behind Cloudflare Edge Proxy',
         role: 'backend_compute',
-        services: ['Cloudflare Workers V8 Engine', 'Edge API Route Handlers'],
-        evidence: ['Cloudflare Edge Compute Infrastructure', frontendCloudProvider?.region ? frontendCloudProvider.region : 'Anycast POP'],
+        services: ['Origin Server (IP Shielded by Cloudflare Proxy)', 'Cloudflare Reverse Proxy / WAF'],
+        evidence: ['Origin IP masked behind Cloudflare Anycast Proxy', ...(frontendCloudProvider?.evidence || [])],
         region: frontendCloudProvider?.region,
         badgeColor: 'orange',
-        confidence: 'High (Cloudflare Workers Verified)'
+        confidence: 'Verified (Origin Proxied via Cloudflare)'
+      };
+    }
+    if (feCode === 'fastly') {
+      return {
+        name: 'Origin Shielded via Fastly CDN',
+        code: 'fastly_proxy',
+        category: 'Origin Server Behind Fastly Edge CDN',
+        role: 'backend_compute',
+        services: ['Origin Server (Behind Fastly Edge Cache)', 'Fastly Reverse Proxy'],
+        evidence: ['Origin IP masked behind Fastly Anycast CDN', ...(frontendCloudProvider?.evidence || [])],
+        region: frontendCloudProvider?.region,
+        badgeColor: 'rose',
+        confidence: 'Verified (Origin Proxied via Fastly)'
+      };
+    }
+    if (feCode === 'akamai') {
+      return {
+        name: 'Origin Shielded via Akamai Edge',
+        code: 'akamai_proxy',
+        category: 'Origin Server Behind Akamai Edge CDN',
+        role: 'backend_compute',
+        services: ['Origin Server (Behind Akamai Intelligent Edge)', 'Akamai Edge Reverse Proxy'],
+        evidence: ['Origin IP masked behind Akamai Edge CDN', ...(frontendCloudProvider?.evidence || [])],
+        region: frontendCloudProvider?.region,
+        badgeColor: 'cyan',
+        confidence: 'Verified (Origin Proxied via Akamai)'
       };
     }
     if (feCode === 'aws') {
@@ -4794,14 +5025,15 @@ class UniversalApiCrawler {
         confidence: 'High (Hostinger Verified)'
       };
     }
-    if (feCode === 'github_pages') {
+    if (feCode === 'github_cloud' || feCode === 'github_pages') {
       return {
         name: 'GitHub Cloud Infrastructure',
-        code: 'github_pages',
+        code: feCode,
         category: 'GitHub Enterprise Cloud & Edge Infrastructure',
         role: 'backend_compute',
         services: ['GitHub Application & Edge Servers', 'GitHub REST / GraphQL API Engine'],
         evidence: [...(frontendCloudProvider?.evidence || ['GitHub Cloud Infrastructure'])],
+        region: frontendCloudProvider?.region,
         badgeColor: 'slate',
         confidence: 'High (GitHub Verified)'
       };
@@ -4817,6 +5049,55 @@ class UniversalApiCrawler {
         region: frontendCloudProvider?.region,
         badgeColor: 'indigo',
         confidence: 'High (Webflow Cloud Verified)'
+      };
+    }
+    if (feCode === 'wix') {
+      return {
+        name: 'Wix Cloud Platform',
+        code: 'wix',
+        category: 'Managed Web Experience Cloud',
+        role: 'backend_compute',
+        services: ['Wix Multi-Cloud Backend', 'Wix Velo / Managed Services'],
+        evidence: [...(frontendCloudProvider?.evidence || ['Wix Cloud Infrastructure'])],
+        badgeColor: 'indigo',
+        confidence: 'High (Wix Cloud Verified)'
+      };
+    }
+    if (feCode === 'framer') {
+      return {
+        name: 'Framer Cloud (AWS)',
+        code: 'framer',
+        category: 'Managed Web Experience Cloud (AWS Infrastructure)',
+        role: 'backend_compute',
+        services: ['Framer Managed Edge & Origin (AWS)'],
+        evidence: [...(frontendCloudProvider?.evidence || ['Framer Cloud Infrastructure'])],
+        region: frontendCloudProvider?.region,
+        badgeColor: 'violet',
+        confidence: 'High (Framer Cloud Verified)'
+      };
+    }
+    if (feCode === 'squarespace') {
+      return {
+        name: 'Squarespace Cloud',
+        code: 'squarespace',
+        category: 'Managed Web Experience Cloud',
+        role: 'backend_compute',
+        services: ['Squarespace Managed Application Cloud'],
+        evidence: [...(frontendCloudProvider?.evidence || ['Squarespace Cloud Infrastructure'])],
+        badgeColor: 'slate',
+        confidence: 'High (Squarespace Verified)'
+      };
+    }
+    if (feCode === 'shopify') {
+      return {
+        name: 'Shopify Cloud (GCP)',
+        code: 'shopify',
+        category: 'Global E-Commerce Cloud (Google Cloud Infrastructure)',
+        role: 'backend_compute',
+        services: ['Shopify Storefront & Commerce Backend (GCP)'],
+        evidence: [...(frontendCloudProvider?.evidence || ['Shopify Cloud Infrastructure'])],
+        badgeColor: 'emerald',
+        confidence: 'High (Shopify Verified)'
       };
     }
     if (feCode === 'netlify') {
@@ -5053,11 +5334,14 @@ class UniversalApiCrawler {
     resolvedIps = [],
     cnameRecords = [],
     nsRecords = [],
+    ptrRecords = [],
     html = '',
     headers = {},
     backendHeaders = {},
     primaryApiGateway = null,
     primaryApiIp = null,
+    primaryApiCnames = [],
+    primaryApiPtrs = [],
     primaryApiHeaders = {},
     scriptUrls = [],
     scriptContents = new Map(),
@@ -5589,6 +5873,7 @@ class UniversalApiCrawler {
       resolvedIps,
       cnameRecords,
       nsRecords,
+      ptrRecords,
       html,
       backendDomains
     });
@@ -5601,6 +5886,8 @@ class UniversalApiCrawler {
       originHeaders: headersMap || {},
       primaryApiGateway,
       primaryApiIp,
+      primaryApiCnames,
+      primaryApiPtrs,
       primaryApiHeaders: primaryApiHeaders || {},
       frontendCloudProvider,
       serverRuntime,
