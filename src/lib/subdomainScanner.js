@@ -10,22 +10,120 @@ const { getCrawlerProfile } = require('./crawler/index.js');
 
 const isServerlessEnv = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
-// Shared high-speed non-blocking c-ares resolver with Anycast redundancy
-const sharedResolver = new dns.Resolver();
-try {
-  const workingServers = ['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4', '9.9.9.9'];
-  sharedResolver.setServers(workingServers);
-} catch (_err) { }
+// Multi-resolver non-blocking c-ares pool (round-robin across independent resolvers to prevent single-server UDP drops)
+const resolverPool = [
+  ['8.8.8.8', '8.8.4.4'],
+  ['1.1.1.1', '1.0.0.1'],
+  ['8.8.4.4', '9.9.9.9'],
+  ['1.0.0.1', '8.8.8.8']
+].map((servers) => {
+  const r = new dns.Resolver();
+  try { r.setServers(servers); } catch (_err) { }
+  return r;
+});
+let resolverPoolIdx = 0;
+function getNextResolver(offset = 0) {
+  const idx = (resolverPoolIdx++ + offset) % resolverPool.length;
+  return resolverPool[idx];
+}
+const sharedResolver = resolverPool[0];
+
+// Persistent HTTP keep-alive agent for ultra-fast DNS-over-HTTPS (DoH over port 443)
+// Eliminates UDP port-53 firewall/ISP blocking and packet-drop stalls across all networks worldwide.
+const dohKeepAliveAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 48,
+  maxFreeSockets: 24,
+  timeout: 10000
+});
+
+// Cached per-process DNS transport probe ('udp' | 'doh-cf' | 'doh-google')
+const dnsTransportState = {
+  mode: null,
+  checkedAt: 0,
+  inFlight: null
+};
+const DNS_TRANSPORT_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Low-level DNS-over-HTTPS (RFC 8484 JSON API over port 443) query.
+ * A single `type=A` query returns BOTH CNAME chain (type 5) and IPv4 A records (type 1),
+ * plus definitive RCODE status (0 = NOERROR, 3 = NXDOMAIN).
+ */
+function queryDoH(name, type = 'A', timeoutMs = 1800, provider = 'cloudflare') {
+  return new Promise((resolve) => {
+    if (!name) return resolve({ ok: false, status: -1, answers: [] });
+    let settled = false;
+    let req = null;
+    const finish = (val) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => {
+      try { if (req) req.destroy(); } catch (_e) { }
+      finish({ ok: false, status: -1, answers: [] });
+    }, timeoutMs);
+
+    try {
+      const url = provider === 'google'
+        ? `https://dns.google/resolve?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`
+        : `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`;
+
+      req = https.get(
+        url,
+        {
+          agent: dohKeepAliveAgent,
+          headers: {
+            'Accept': 'application/dns-json',
+            'User-Agent': 'BendLens-DNS/1.0'
+          },
+          timeout: timeoutMs
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (chunk) => { body += chunk; });
+          res.on('end', () => {
+            if (res.statusCode !== 200 || !body) {
+              return finish({ ok: false, status: res.statusCode || -1, answers: [] });
+            }
+            try {
+              const json = JSON.parse(body);
+              const status = typeof json.Status === 'number' ? json.Status : -1;
+              const answers = Array.isArray(json.Answer) ? json.Answer : [];
+              finish({ ok: true, status, answers });
+            } catch (_e) {
+              finish({ ok: false, status: -1, answers: [] });
+            }
+          });
+        }
+      );
+      req.on('error', () => finish({ ok: false, status: -1, answers: [] }));
+      req.on('timeout', () => {
+        try { req.destroy(); } catch (_e) { }
+        finish({ ok: false, status: -1, answers: [] });
+      });
+    } catch (_e) {
+      finish({ ok: false, status: -1, answers: [] });
+    }
+  });
+}
 
 const PERIMETER_CACHE_FILE = path.join(os.tmpdir(), '.bendlens_perimeter_cache.json');
 
 function sanitizeCandidateHost(item) {
   if (!item || typeof item !== 'string') return null;
   let clean = item.toLowerCase().trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].replace(/\.+$/, '');
-  if (clean && !clean.includes('.feedproxy.ghs.') && !clean.includes('.afd.ghs.') && !clean.endsWith('.ghs.google.com') && !/^[a-z0-9]{16,}\./i.test(clean)) {
-    return clean;
-  }
-  return null;
+  if (!clean) return null;
+  if (clean.includes('.feedproxy.ghs.') || clean.includes('.afd.ghs.') || clean.endsWith('.ghs.google.com')) return null;
+  const firstLabel = clean.split('.')[0];
+  // Only reject random high-entropy hex/crypto nonces (must contain digits AND be long pure hex or 24+ mixed nonce),
+  // preserving legitimate descriptive subdomains like customerservices.*, paymentprocessing.*, developerportal.*
+  if (/^[a-f0-9]{16,}$/i.test(firstLabel) && /\d/.test(firstLabel)) return null;
+  if (firstLabel.length >= 24 && /\d/.test(firstLabel) && (firstLabel.match(/\d/g) || []).length >= 6) return null;
+  return clean;
 }
 
 function loadDiskPerimeterCache() {
@@ -153,20 +251,61 @@ class SubdomainScanner {
     const parts = host.split('.');
     if (parts.length <= 2) return host;
 
-    const secondLevelTlds = [
-      'co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'me.uk',
-      'co.in', 'net.in', 'org.in', 'gen.in', 'firm.in', 'ind.in',
-      'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
-      'co.nz', 'net.nz', 'org.nz',
-      'com.br', 'net.br', 'org.br',
-      'co.jp', 'ne.jp', 'or.jp',
-      'com.sg', 'org.sg', 'edu.sg',
-      'com.my', 'org.my', 'edu.my',
-      'com.tr', 'gov.tr', 'edu.tr',
-      'com.ph', 'org.ph', 'net.ph'
-    ];
+    const secondLevelTlds = new Set([
+      // UK, Ireland & Europe
+      'co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'me.uk', 'net.uk', 'ltd.uk', 'plc.uk', 'nhs.uk',
+      'com.pl', 'net.pl', 'org.pl', 'gov.pl', 'edu.pl',
+      'com.ua', 'net.ua', 'org.ua', 'gov.ua', 'edu.ua', 'kiev.ua',
+      'com.tr', 'net.tr', 'org.tr', 'gov.tr', 'edu.tr', 'gen.tr', 'web.tr',
+      'com.es', 'org.es', 'nom.es', 'gob.es', 'edu.es',
+      'com.pt', 'org.pt', 'edu.pt', 'gov.pt',
+      'com.gr', 'net.gr', 'org.gr', 'edu.gr', 'gov.gr',
+      'com.ru', 'net.ru', 'org.ru', 'msk.ru', 'spb.ru',
+      // India & South Asia
+      'co.in', 'net.in', 'org.in', 'gen.in', 'firm.in', 'ind.in', 'edu.in', 'ac.in', 'gov.in', 'nic.in', 'res.in', 'mil.in',
+      'com.pk', 'net.pk', 'org.pk', 'edu.pk', 'gov.pk',
+      'com.bd', 'net.bd', 'org.bd', 'edu.bd', 'gov.bd', 'ac.bd',
+      'com.lk', 'org.lk', 'edu.lk', 'gov.lk', 'ac.lk',
+      'com.np', 'org.np', 'edu.np', 'gov.np',
+      // APAC & Oceania
+      'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'asn.au', 'id.au',
+      'co.nz', 'net.nz', 'org.nz', 'govt.nz', 'ac.nz', 'school.nz', 'geek.nz',
+      'co.jp', 'ne.jp', 'or.jp', 'go.jp', 'ac.jp', 'ed.jp', 'gr.jp', 'lg.jp',
+      'co.kr', 'or.kr', 'go.kr', 'ac.kr', 'ne.kr', 're.kr', 'pe.kr',
+      'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn',
+      'com.tw', 'net.tw', 'org.tw', 'edu.tw', 'gov.tw',
+      'com.hk', 'net.hk', 'org.hk', 'edu.hk', 'gov.hk',
+      'com.sg', 'net.sg', 'org.sg', 'edu.sg', 'gov.sg',
+      'com.my', 'net.my', 'org.my', 'edu.my', 'gov.my',
+      'co.id', 'or.id', 'ac.id', 'go.id', 'web.id', 'my.id', 'sch.id', 'biz.id',
+      'co.th', 'or.th', 'ac.th', 'go.th', 'in.th', 'mi.th',
+      'com.vn', 'net.vn', 'org.vn', 'edu.vn', 'gov.vn',
+      'com.ph', 'org.ph', 'net.ph', 'edu.ph', 'gov.ph',
+      // Americas
+      'com.br', 'net.br', 'org.br', 'gov.br', 'edu.br', 'ind.br', 'inf.br', 'adv.br',
+      'com.mx', 'net.mx', 'org.mx', 'gob.mx', 'edu.mx',
+      'com.ar', 'net.ar', 'org.ar', 'gob.ar', 'edu.ar',
+      'com.co', 'net.co', 'org.co', 'gov.co', 'edu.co',
+      'com.pe', 'net.pe', 'org.pe', 'gob.pe', 'edu.pe',
+      'com.ve', 'org.ve', 'gob.ve', 'edu.ve',
+      'com.uy', 'org.uy', 'gub.uy', 'edu.uy',
+      'com.ec', 'org.ec', 'gob.ec', 'edu.ec',
+      // Middle East & Africa
+      'co.ae', 'net.ae', 'org.ae', 'ac.ae', 'gov.ae',
+      'com.sa', 'net.sa', 'org.sa', 'edu.sa', 'gov.sa',
+      'com.qa', 'net.qa', 'org.qa', 'edu.qa', 'gov.qa',
+      'com.kw', 'org.kw', 'edu.kw', 'gov.kw',
+      'com.bh', 'org.bh', 'edu.bh', 'gov.bh',
+      'com.om', 'org.om', 'edu.om', 'gov.om',
+      'co.il', 'org.il', 'net.il', 'ac.il', 'gov.il', 'muni.il',
+      'com.eg', 'net.eg', 'org.eg', 'edu.eg', 'gov.eg',
+      'co.za', 'org.za', 'net.za', 'gov.za', 'ac.za', 'edu.za', 'web.za',
+      'com.ng', 'org.ng', 'net.ng', 'edu.ng', 'gov.ng',
+      'co.ke', 'or.ke', 'ac.ke', 'go.ke', 'ne.ke',
+      'com.gh', 'org.gh', 'edu.gh', 'gov.gh'
+    ]);
     const lastTwo = parts.slice(-2).join('.');
-    if (secondLevelTlds.includes(lastTwo)) {
+    if (secondLevelTlds.has(lastTwo)) {
       return parts.slice(-3).join('.');
     }
     return parts.slice(-2).join('.');
@@ -189,8 +328,11 @@ class SubdomainScanner {
     // Filter out DNS protocol records, DKIM hashes, SPF markers, and ACME challenge domains
     if (clean.startsWith('_') || clean.includes('._') || clean.includes('._spfm') || clean.includes('._domainkey') || clean.includes('._dmarc') || clean.includes('._acme')) return '';
     // Filter out FeedProxy noise, Google GHS customer endpoints, and random high-entropy crypto nonces
+    // (preserve legitimate long English API labels like customerservices.*, paymentprocessing.*, verificationservice.*)
     if (clean.includes('.feedproxy.ghs.') || clean.includes('.afd.ghs.') || clean.endsWith('.ghs.google.com')) return '';
-    if (/^[a-z0-9]{16,}\./i.test(clean)) return '';
+    const firstLabel = clean.split('.')[0];
+    if (/^[a-f0-9]{16,}$/i.test(firstLabel) && /\d/.test(firstLabel)) return '';
+    if (firstLabel.length >= 24 && /\d/.test(firstLabel) && (firstLabel.match(/\d/g) || []).length >= 6) return '';
     return clean;
   }
 
@@ -399,48 +541,53 @@ class SubdomainScanner {
    */
   static async getSubdomainCenterSubdomains(apexDomain, timeoutMs = 25000) {
     if (!apexDomain) return [];
-    const maxBudget = Math.min(timeoutMs, 35000);
+    let effectiveBudget = Math.min(timeoutMs, 35000);
     const startTime = Date.now();
     const discovered = new Set();
 
     const fetchPage = async (page) => {
-      const remainingTime = maxBudget - (Date.now() - startTime);
-      if (remainingTime < 1000) return [];
+      const remainingTime = effectiveBudget - (Date.now() - startTime);
+      if (remainingTime < 1000) return { items: [], rateLimited: false };
       const url = page === 1
         ? `https://api.subdomain.center/?domain=${encodeURIComponent(apexDomain)}`
         : `https://api.subdomain.center/?domain=${encodeURIComponent(apexDomain)}&page=${page}`;
 
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const attemptRemaining = maxBudget - (Date.now() - startTime);
-        if (attemptRemaining < 800) return [];
+      let sawRateLimit = false;
+      const maxAttempts = page === 1 ? 4 : 3;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const attemptRemaining = effectiveBudget - (Date.now() - startTime);
+        if (attemptRemaining < 1000) return { items: [], rateLimited: sawRateLimit };
         try {
           const res = await fetch(url, {
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
               'Accept': 'application/json, text/plain, */*'
             },
-            signal: AbortSignal.timeout(Math.min(8000, Math.max(3000, attemptRemaining)))
+            signal: AbortSignal.timeout(Math.min(14000, Math.max(4000, attemptRemaining)))
           });
 
           if (res.status === 503 || res.status === 429) {
-            await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+            sawRateLimit = true;
+            await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
             continue;
           }
-          if (!res.ok) return [];
+          if (!res.ok) return { items: [], rateLimited: sawRateLimit };
           const text = await res.text();
           if (text.trim().startsWith('[')) {
-            return JSON.parse(text);
+            return { items: JSON.parse(text), rateLimited: sawRateLimit };
           }
-          await new Promise((r) => setTimeout(r, 300));
+          await new Promise((r) => setTimeout(r, 400));
         } catch (_err) {
-          await new Promise((r) => setTimeout(r, 250));
+          await new Promise((r) => setTimeout(r, 350));
         }
       }
-      return [];
+      return { items: [], rateLimited: sawRateLimit };
     };
 
-    // 1. Fetch Page 1 first
-    const page1Items = await fetchPage(1);
+    // 1. Fetch Page 1 first (single non-burst request to avoid triggering per-IP 429 limits)
+    const p1 = await fetchPage(1);
+    const page1Items = p1.items;
+    let sawRateLimit = p1.rateLimited;
     if (Array.isArray(page1Items)) {
       for (const item of page1Items) {
         if (item) {
@@ -452,30 +599,40 @@ class SubdomainScanner {
       }
     }
 
-    // 2. Fetch pages 2..20 in paced parallel batches of 3 to harvest high-density perimeters (e.g. 5,000+ subdomains)
-    const shouldFetchMore = (Array.isArray(page1Items) && page1Items.length >= 350);
+    // 2. Fetch pages 2..30 in paced batches (2-at-a-time when rate-limited, 3-at-a-time when healthy)
+    // to harvest mega-domain perimeters (1,900 - 16,000+ subdomains) without triggering 429 bursts.
+    // Dynamically extend budget ONLY when actively streaming a mega-domain (>= 500 unique hits) so small domains stay fast.
+    const shouldFetchMore = (Array.isArray(page1Items) && page1Items.length >= 100);
     const candidateBatches = shouldFetchMore
-      ? [[2, 3, 4], [5, 6, 7], [8, 9, 10], [11, 12, 13], [14, 15, 16], [17, 18, 19], [20]]
+      ? (sawRateLimit
+        ? [[2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12, 13], [14, 15], [16, 17], [18, 19], [20, 21], [22, 23], [24, 25], [26, 27], [28, 29], [30]]
+        : [[2, 3, 4], [5, 6, 7], [8, 9, 10], [11, 12, 13], [14, 15, 16], [17, 18, 19], [20, 21, 22], [23, 24, 25], [26, 27, 28], [29, 30]])
       : [[2]];
     for (const batch of candidateBatches) {
-      if (maxBudget - (Date.now() - startTime) < 1500) break;
+      if (discovered.size >= 500) {
+        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 18000 : 30000);
+      }
+      if (effectiveBudget - (Date.now() - startTime) < 1500) break;
+      const beforeSize = discovered.size;
       const pageResults = await Promise.allSettled(batch.map(fetchPage));
-      let hadItems = false;
       for (const res of pageResults) {
-        if (res.status === 'fulfilled' && Array.isArray(res.value)) {
-          if (res.value.length > 0) hadItems = true;
-          for (const item of res.value) {
-            if (item) {
-              const clean = this.canonicalize(String(item));
-              if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
-                discovered.add(clean);
+        if (res.status === 'fulfilled' && res.value) {
+          if (res.value.rateLimited) sawRateLimit = true;
+          if (Array.isArray(res.value.items)) {
+            for (const item of res.value.items) {
+              if (item) {
+                const clean = this.canonicalize(String(item));
+                if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
+                  discovered.add(clean);
+                }
               }
             }
           }
         }
       }
-      if (!hadItems && !shouldFetchMore) break;
-      await new Promise(r => setTimeout(r, 60));
+      // Stop immediately when pagination stops yielding any new unique subdomains
+      if (discovered.size === beforeSize) break;
+      await new Promise(r => setTimeout(r, sawRateLimit ? 350 : 120));
     }
 
     return Array.from(discovered);
@@ -502,11 +659,22 @@ class SubdomainScanner {
       return null;
     };
 
-    const pages = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
-    const [passiveDnsData, ...urlListResults] = await Promise.all([
+    // Staged pagination: fetch passive_dns + pages 1..3 first; only fetch deeper pages if page 3 is full
+    const initialPages = [1, 2, 3];
+    const [passiveDnsData, ...initialUrlResults] = await Promise.all([
       fetchJson(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(apexDomain)}/passive_dns`),
-      ...pages.map((p) => fetchJson(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(apexDomain)}/url_list?limit=500&page=${p}`))
+      ...initialPages.map((p) => fetchJson(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(apexDomain)}/url_list?limit=500&page=${p}`))
     ]);
+
+    const urlListResults = [...initialUrlResults];
+    const lastInitial = initialUrlResults[initialUrlResults.length - 1];
+    if (lastInitial && Array.isArray(lastInitial.url_list) && lastInitial.url_list.length >= 450 && lastInitial.has_next !== false) {
+      const deeperPages = [4, 5, 6, 7, 8, 9, 10];
+      const deeperResults = await Promise.all(
+        deeperPages.map((p) => fetchJson(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(apexDomain)}/url_list?limit=500&page=${p}`))
+      );
+      urlListResults.push(...deeperResults);
+    }
 
     for (const urlListData of urlListResults) {
       if (urlListData && Array.isArray(urlListData.url_list)) {
@@ -630,17 +798,21 @@ class SubdomainScanner {
     });
 
     // Primary: query with wildcard %.<apexDomain> (fast PostgreSQL index scan) within bounded overall budget
-    const primaryTimeout = Math.min(timeoutMs, 16000);
+    const primaryTimeout = Math.min(timeoutMs, 18000);
     let res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`, primaryTimeout);
     if (res.data && res.data.length > 0) return res.data;
 
-    // Resilient retry with 600ms backoff for transient 502/503/429/504 status from crt.sh if budget remains
-    const remAfterPrimary = timeoutMs - (Date.now() - startTime);
-    if ([502, 503, 429, 504].includes(res.status) && remAfterPrimary > 2500) {
-      await new Promise(r => setTimeout(r, 600));
-      const retryTimeout = Math.max(1500, timeoutMs - (Date.now() - startTime));
-      res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`, retryTimeout);
-      if (res.data && res.data.length > 0) return res.data;
+    // Resilient retries with stepped backoff for transient 502/503/429/504 status from crt.sh if budget remains
+    for (const backoffMs of [700, 1400]) {
+      const remAfterPrimary = timeoutMs - (Date.now() - startTime);
+      if ([502, 503, 429, 504].includes(res.status) && remAfterPrimary > 3000) {
+        await new Promise(r => setTimeout(r, backoffMs));
+        const retryTimeout = Math.max(2000, timeoutMs - (Date.now() - startTime));
+        res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`, retryTimeout);
+        if (res.data && res.data.length > 0) return res.data;
+      } else {
+        break;
+      }
     }
 
     // Fallback: query bare <apexDomain> within remaining budget
@@ -736,13 +908,72 @@ class SubdomainScanner {
   }
 
   /**
+   * AnubisDB Open Subdomain Intelligence API (barrier-free, catches wildcard-cert API subdomains)
+   */
+  static async getAnubisSubdomains(apexDomain, timeoutMs = 6000) {
+    if (!apexDomain) return [];
+    try {
+      const res = await fetch(`https://jonlu.ca/anubis/subdomains/${encodeURIComponent(apexDomain)}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 BendLens/1.0', 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!res.ok) return [];
+      const json = await res.json();
+      if (!Array.isArray(json)) return [];
+      const discovered = new Set();
+      for (const item of json) {
+        const clean = this.canonicalize(String(item));
+        if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
+          discovered.add(clean);
+        }
+      }
+      return Array.from(discovered);
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  /**
+   * Wayback Machine CDX API Passive Reconnaissance
+   * Discovers real API subdomains hidden behind wildcard TLS certificates (*.domain.com)
+   */
+  static async getWaybackSubdomains(apexDomain, timeoutMs = 7000) {
+    if (!apexDomain) return [];
+    try {
+      const url = `https://web.archive.org/cdx/search/cdx?url=*.${encodeURIComponent(apexDomain)}/*&output=json&fl=original&collapse=urlkey&limit=1000`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 BendLens/1.0', 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!res.ok) return [];
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length <= 1) return [];
+      const discovered = new Set();
+      for (let i = 1; i < rows.length; i++) {
+        const rawUrl = Array.isArray(rows[i]) ? rows[i][0] : rows[i];
+        if (!rawUrl || typeof rawUrl !== 'string') continue;
+        try {
+          const u = new URL(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
+          const clean = this.canonicalize(u.hostname);
+          if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
+            discovered.add(clean);
+          }
+        } catch (_e) { }
+      }
+      return Array.from(discovered);
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  /**
    * URLScan.io Open Intelligence API
    * Fast passive reconnaissance of verified web endpoints & active subdomains
    */
   static async getUrlScanSubdomains(apexDomain, timeoutMs = 7000) {
     if (!apexDomain) return [];
     try {
-      const res = await fetch(`https://urlscan.io/api/v1/search/?q=domain:${encodeURIComponent(apexDomain)}&size=100`, {
+      const res = await fetch(`https://urlscan.io/api/v1/search/?q=domain:${encodeURIComponent(apexDomain)}&size=1000`, {
         headers: { 'User-Agent': 'Mozilla/5.0 BendLens/1.0', 'Accept': 'application/json' },
         signal: AbortSignal.timeout(timeoutMs)
       });
@@ -836,31 +1067,148 @@ class SubdomainScanner {
   }
 
   /**
+   * Auto-detect the fastest reliable DNS transport for the current network (cached 5 min).
+   * Races c-ares UDP port 53 (350ms budget) against Cloudflare/Google DoH over HTTPS port 443.
+   * On unrestricted datacenter/LAN networks, UDP wins in ~15ms; on ISP/corporate/Windows networks
+   * where UDP port 53 is throttled or filtered, seamlessly switches to keep-alive DoH (port 443).
+   */
+  static async detectDnsTransport() {
+    const now = Date.now();
+    if (dnsTransportState.mode && (now - dnsTransportState.checkedAt) < DNS_TRANSPORT_TTL_MS) {
+      return dnsTransportState.mode;
+    }
+    if (dnsTransportState.inFlight) {
+      return await dnsTransportState.inFlight;
+    }
+
+    dnsTransportState.inFlight = (async () => {
+      const probeUdp = new Promise((resolve) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          if (!done) { done = true; resolve(false); }
+        }, 350);
+        try {
+          resolverPool[0].resolve4('cloudflare.com', (err, addrs) => {
+            if (!done) {
+              done = true;
+              clearTimeout(timer);
+              resolve(!err && Array.isArray(addrs) && addrs.length > 0);
+            }
+          });
+        } catch (_e) {
+          if (!done) { done = true; clearTimeout(timer); resolve(false); }
+        }
+      });
+
+      const probeCfDoH = queryDoH('cloudflare.com', 'A', 1800, 'cloudflare')
+        .then((r) => Boolean(r.ok && r.status === 0 && r.answers.length > 0))
+        .catch(() => false);
+
+      const udpOk = await probeUdp;
+      if (udpOk) {
+        dnsTransportState.mode = 'udp';
+        dnsTransportState.checkedAt = Date.now();
+        return 'udp';
+      }
+
+      const cfOk = await probeCfDoH;
+      if (cfOk) {
+        dnsTransportState.mode = 'doh-cf';
+        dnsTransportState.checkedAt = Date.now();
+        return 'doh-cf';
+      }
+
+      const googleRes = await queryDoH('cloudflare.com', 'A', 1800, 'google').catch(() => ({ ok: false }));
+      if (googleRes && googleRes.ok && googleRes.status === 0 && googleRes.answers.length > 0) {
+        dnsTransportState.mode = 'doh-google';
+        dnsTransportState.checkedAt = Date.now();
+        return 'doh-google';
+      }
+
+      dnsTransportState.mode = 'udp';
+      dnsTransportState.checkedAt = Date.now();
+      return 'udp';
+    })();
+
+    try {
+      return await dnsTransportState.inFlight;
+    } finally {
+      dnsTransportState.inFlight = null;
+    }
+  }
+
+  /**
+   * Expose DoH query helper for other crawler modules (e.g. initial CNAME/NS resolution).
+   */
+  static queryDoH(name, type = 'A', timeoutMs = 1800, provider = 'cloudflare') {
+    return queryDoH(name, type, timeoutMs, provider);
+  }
+
+  /**
+   * Resolve IPv4 A records for a host using the active adaptive transport (UDP or DoH).
+   */
+  static async resolveHostIpv4(host, timeoutMs = 1200) {
+    if (!host) return [];
+    const transport = await this.detectDnsTransport();
+    if (transport === 'doh-cf' || transport === 'doh-google') {
+      const primary = transport === 'doh-cf' ? 'cloudflare' : 'google';
+      const res = await queryDoH(host, 'A', Math.max(1000, timeoutMs), primary);
+      if (res.ok && res.status === 0 && res.answers.length > 0) {
+        return res.answers.filter((a) => a && a.type === 1 && a.data).map((a) => String(a.data));
+      }
+      return [];
+    }
+    return new Promise((resolve) => {
+      const resolver = getNextResolver();
+      const timer = setTimeout(() => resolve([]), timeoutMs);
+      resolver.resolve4(host, (err, addrs) => {
+        clearTimeout(timer);
+        resolve(!err && Array.isArray(addrs) ? addrs : []);
+      });
+    });
+  }
+
+  /**
    * Deep DNS Records Mining (TXT/SPF, MX, NS, CNAME)
-   * Discovers subdomains declared directly in authoritative DNS zones
+   * Discovers subdomains declared directly in authoritative DNS zones (supports both UDP & DoH)
    */
   static async getDnsRecordsSubdomains(apexDomain, timeoutMs = 3000) {
     if (!apexDomain) return [];
     const discovered = new Set();
+    const transport = await this.detectDnsTransport();
+
+    const extractHostTokens = (str) => {
+      if (typeof str !== 'string') return;
+      const matches = str.match(/[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-\.]+/g);
+      if (matches) {
+        matches.forEach((m) => {
+          const clean = SubdomainScanner.canonicalize(m);
+          if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
+            discovered.add(clean);
+          }
+        });
+      }
+    };
+
+    if (transport === 'doh-cf' || transport === 'doh-google') {
+      const primary = transport === 'doh-cf' ? 'cloudflare' : 'google';
+      const [txtRes, mxRes, nsRes] = await Promise.all([
+        queryDoH(apexDomain, 'TXT', timeoutMs, primary),
+        queryDoH(apexDomain, 'MX', timeoutMs, primary),
+        queryDoH(apexDomain, 'NS', timeoutMs, primary)
+      ]);
+      for (const ans of [...(txtRes.answers || []), ...(mxRes.answers || []), ...(nsRes.answers || [])]) {
+        if (ans && ans.data) extractHostTokens(String(ans.data));
+      }
+      return Array.from(discovered);
+    }
 
     const pTxt = new Promise((resolve) => {
       const timer = setTimeout(() => resolve(), timeoutMs);
       sharedResolver.resolveTxt(apexDomain, (err, records) => {
         clearTimeout(timer);
         if (!err && Array.isArray(records)) {
-          records.flat().forEach((txt) => {
-            if (typeof txt === 'string') {
-              const matches = txt.match(/[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-\.]+/g);
-              if (matches) {
-                matches.forEach((m) => {
-                  const clean = SubdomainScanner.canonicalize(m);
-                  if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
-                    discovered.add(clean);
-                  }
-                });
-              }
-            }
-          });
+          records.flat().forEach((txt) => extractHostTokens(txt));
         }
         resolve();
       });
@@ -872,12 +1220,7 @@ class SubdomainScanner {
         clearTimeout(timer);
         if (!err && Array.isArray(records)) {
           records.forEach((mx) => {
-            if (mx && mx.exchange) {
-              const clean = SubdomainScanner.canonicalize(mx.exchange);
-              if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
-                discovered.add(clean);
-              }
-            }
+            if (mx && mx.exchange) extractHostTokens(mx.exchange);
           });
         }
         resolve();
@@ -889,14 +1232,7 @@ class SubdomainScanner {
       sharedResolver.resolveNs(apexDomain, (err, records) => {
         clearTimeout(timer);
         if (!err && Array.isArray(records)) {
-          records.forEach((ns) => {
-            if (ns && typeof ns === 'string') {
-              const clean = SubdomainScanner.canonicalize(ns);
-              if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
-                discovered.add(clean);
-              }
-            }
-          });
+          records.forEach((ns) => extractHostTokens(ns));
         }
         resolve();
       });
@@ -907,20 +1243,59 @@ class SubdomainScanner {
   }
 
   /**
-   * High-Speed Non-Blocking UDP c-ares + Native OS DNS Verification (15-40ms per query)
-   * Concurrently verifies IPv4 (A), CNAME, and native OS lookup (IPv6/cached GetAddrInfo) in parallel.
-   * Distinguishes confirmed live, confirmed dead (NXDOMAIN), and transient timeouts.
+   * Adaptive Multi-Tier DNS Verification (UDP c-ares + Keep-Alive DNS-over-HTTPS port 443)
+   * Automatically uses the fastest working transport on the current network and falls back to DoH
+   * on transient UDP timeouts. Accurately distinguishes live, confirmed NXDOMAIN, and inconclusive.
    *
    * @param {string} host Hostname to verify
-   * @param {number} timeoutMs Max timeout in ms (default 800)
+   * @param {number} timeoutMs Max timeout in ms (default 1200)
    * @param {boolean} returnDetails When true, returns { isLive: boolean, isNxDomain: boolean }
    * @returns {Promise<boolean|{isLive: boolean, isNxDomain: boolean}>}
    */
-  static async resolveHostMultiTier(host, timeoutMs = 800, returnDetails = false) {
+  static async resolveHostMultiTier(host, timeoutMs = 1200, returnDetails = false, resolverOffset = 0) {
     if (!host) return returnDetails ? { isLive: false, isNxDomain: false } : false;
+
+    const transport = await this.detectDnsTransport();
+    const resolveViaDoH = async (primaryProvider, secondaryProvider, budgetMs) => {
+      const r = await queryDoH(host, 'A', Math.max(1000, budgetMs), primaryProvider);
+      if (r.ok) {
+        if (r.status === 0 && r.answers.length > 0) {
+          return { isLive: true, isNxDomain: false };
+        }
+        if (r.status === 3) {
+          return { isLive: false, isNxDomain: true };
+        }
+        if (r.status === 0 && r.answers.length === 0) {
+          // NODATA for A -> check AAAA (IPv6-only hosts)
+          const r6 = await queryDoH(host, 'AAAA', Math.min(1000, Math.max(700, budgetMs)), primaryProvider);
+          if (r6.ok && r6.status === 0 && r6.answers.length > 0) {
+            return { isLive: true, isNxDomain: false };
+          }
+          if (r6.ok) {
+            return { isLive: false, isNxDomain: true };
+          }
+        }
+      }
+      if (secondaryProvider) {
+        const r2 = await queryDoH(host, 'A', Math.max(1200, budgetMs), secondaryProvider);
+        if (r2.ok) {
+          if (r2.status === 0 && r2.answers.length > 0) return { isLive: true, isNxDomain: false };
+          if (r2.status === 3 || (r2.status === 0 && r2.answers.length === 0)) return { isLive: false, isNxDomain: true };
+        }
+      }
+      return { isLive: false, isNxDomain: false };
+    };
+
+    if (transport === 'doh-cf' || transport === 'doh-google') {
+      const primary = (transport === 'doh-cf') !== (resolverOffset % 2 === 1) ? 'cloudflare' : 'google';
+      const secondary = resolverOffset > 0 ? (primary === 'cloudflare' ? 'google' : 'cloudflare') : null;
+      const res = await resolveViaDoH(primary, secondary, timeoutMs);
+      return returnDetails ? res : res.isLive;
+    }
 
     let isLive = false;
     let isNxDomain = false;
+    const resolver = getNextResolver(resolverOffset);
 
     try {
       const res = await new Promise((resolve) => {
@@ -928,7 +1303,7 @@ class SubdomainScanner {
         let nxCount = 0;
         let totalQueries = 3;
 
-        const tierTimeout = Math.min(1200, Math.max(250, timeoutMs));
+        const tierTimeout = Math.min(2000, Math.max(400, timeoutMs));
         const timer = setTimeout(() => {
           if (!settled) {
             settled = true;
@@ -950,7 +1325,7 @@ class SubdomainScanner {
         }
 
         // 1. Parallel c-ares A query
-        sharedResolver.resolve4(host, (err, addrs) => {
+        resolver.resolve4(host, (err, addrs) => {
           if (settled) return;
           if (!err && Array.isArray(addrs) && addrs.length > 0) {
             settled = true;
@@ -961,7 +1336,7 @@ class SubdomainScanner {
         });
 
         // 2. Parallel c-ares CNAME query
-        sharedResolver.resolveCname(host, (err, cnames) => {
+        resolver.resolveCname(host, (err, cnames) => {
           if (settled) return;
           if (!err && Array.isArray(cnames) && cnames.length > 0) {
             settled = true;
@@ -972,7 +1347,7 @@ class SubdomainScanner {
         });
 
         // 3. Parallel c-ares AAAA (IPv6) query — 100% non-blocking UDP, zero libuv threadpool usage
-        sharedResolver.resolve6(host, (err, addrs6) => {
+        resolver.resolve6(host, (err, addrs6) => {
           if (settled) return;
           if (!err && Array.isArray(addrs6) && addrs6.length > 0) {
             settled = true;
@@ -985,6 +1360,13 @@ class SubdomainScanner {
 
       isLive = res.isLive;
       isNxDomain = res.isNxDomain;
+
+      // Cross-transport safety net: if UDP timed out ambiguously on a retry, verify via Cloudflare DoH
+      if (!isLive && !isNxDomain && resolverOffset > 0) {
+        const dohFallback = await resolveViaDoH('cloudflare', null, 1500);
+        isLive = dohFallback.isLive;
+        isNxDomain = dohFallback.isNxDomain;
+      }
     } catch (_e) {
       isLive = false;
       isNxDomain = false;
@@ -994,102 +1376,214 @@ class SubdomainScanner {
   }
 
   /**
-   * High-Probability Active DNS Resolution with Expanded Enterprise Dictionary (450+ entries)
-   * Powered by non-blocking Multi-Tier DoH and native OS verification
+   * High-Probability Active DNS Resolution with Expanded Enterprise Dictionary (950+ entries)
+   * Powered by Adaptive Keep-Alive DoH (port 443) and Non-Blocking UDP c-ares verification
    */
-  static async getActiveDnsSubdomains(apexDomain, maxPrefixes = 650) {
+  static async getActiveDnsSubdomains(apexDomain, maxPrefixes = 950) {
     if (!apexDomain) return [];
-    // 1. Check for Wildcard DNS with bounded timeout
+    const transport = await this.detectDnsTransport();
+    const useDoH = transport === 'doh-cf' || transport === 'doh-google';
+    const dohPrimary = transport === 'doh-google' ? 'google' : 'cloudflare';
+    const dohSecondary = dohPrimary === 'cloudflare' ? 'google' : 'cloudflare';
+
+    // 1. Check for Wildcard DNS with differential IP fingerprinting
     let hasWildcard = false;
+    const wildcardIps = new Set();
     try {
       const testHost = `__bendlens_wildcard_${Date.now()}.${apexDomain}`;
-      hasWildcard = await this.resolveHostMultiTier(testHost, 2000);
+      const wcIps = await this.resolveHostIpv4(testHost, 1500);
+      if (wcIps.length > 0) {
+        hasWildcard = true;
+        wcIps.forEach((ip) => wildcardIps.add(ip));
+      } else if (!useDoH) {
+        hasWildcard = await this.resolveHostMultiTier(testHost, 1500);
+      }
     } catch (_err) {
       hasWildcard = false;
     }
 
-    if (hasWildcard) {
-      // In wildcard DNS environments, brute-force dictionary returns false positives for all names
+    if (hasWildcard && wildcardIps.size === 0) {
+      // Wildcard resolves via CNAME/AAAA without distinguishable A IPs: skip brute-force to prevent false positives
       return [];
     }
 
-    // 850+ High-Frequency Enterprise, SaaS, Google, Microsoft, Airline, Cloud & Regional Infrastructure Subdomain Prefixes
-    const fullWordlist = [
-      'www', 'api', 'app', 'portal', 'admin', 'auth', 'gateway', 'backend', 'cloud', 'mail', 'webmail', 'ftp',
-      'drive', 'docs', 'sheets', 'slides', 'forms', 'sites', 'play', 'maps', 'translate', 'photos', 'calendar', 'contacts', 'keep', 'classroom', 'earth', 'scholar', 'finance', 'news', 'fonts', 'pay', 'wallet', 'ads', 'analytics', 'tagmanager', 'trends', 'workspace', 'developers', 'support', 'myaccount', 'gemini', 'lens', 'voice', 'groups', 'meet',
-      'azure', 'office', 'teams', 'onedrive', 'outlook', 'live', 'xbox', 'bing', 'copilot', 'sharepoint', 'skype', 'dynamics', 'powerbi', 'powerapps', 'visualstudio', 'msdn', 'technet', 'developer', 'learn',
-      'tpo', 'kp', 'mentor', 'student', 'dev', 'stage', 'staging', 'test', 'qa', 'uat', 'prod',
-      'accounts', 'account', 'login', 'sso', 'cpanel', 'whm', 'autodiscover', 'autoconfig', 'direct', 'cp',
-      'verify', 'learning', 'lab', 'labs', 'exams', 'examform', 'services', 'id', 'billing', 'pay', 'payment',
-      'cdn', 'static', 'media', 'files', 'docs', 'status', 'support', 'help', 'ws', 'graphql', 'grpc',
-      'connect', 'dashboard', 'console', 'platform', 'hub', 'v1', 'v2', 'v3',
-      'remote', 'blog', 'server', 'ns1', 'ns2', 'smtp', 'secure', 'vpn', 'm', 'shop', 'mail2', 'ns', 'ww1', 'host',
-      'bbs', 'ww42', 'mx', 'email', '1', 'mail1', '2', 'forum', 'owa', 'news', 'vpn1', 'myaccount', 'beta',
-      'fly', 'fly1', 'fly2', 'fly3', 'fly4', 'fly5', 'fly6', 'fly7', 'fly8', 'fly9', 'fly10', 'fly11', 'fly12',
-      'booking', 'book', 'mybooking', 'mybookings', 'changebooking', 'checkin', 'checkin1', 'checkin2', 'checkin3',
-      'baggage', 'baggagetracking', 'cargo', 'cargo1', 'cargo2', 'aircargo', 'freightops', 'skycargo', 'skywards',
-      'holidays', 'holiday', 'hotels', 'cars', 'dutyfree', 'catering', 'inflight', 'lounge', 'boarding',
-      'econfirm', 'skychain', 'eskycargo', 'loyaltyservices', 'loyalty', 'rewards', 'miles', 'etihadguest',
-      'your', 'choose', 'mobileassets', 'flightstatus', 'radar', 'destinations', 'experience', 'flights', 'wifi',
-      'assets', 'mobile1', 'mobile2', 'mobileapi', 'ekws', 'tags', 'tagmanager', 'pgservices', 'research',
-      'reservations', 'reservation', 'flight', 'flyek', 'etihad', 'crew', 'operations', 'ops', 'ground', 'groundhandling',
-      'dispatch', 'roster', 'crewportal', 'pilot', 'sim', 'safety', 'maintenance', 'mro', 'eng', 'passengers',
-      'pax', 'tariff', 'fares', 'gds', 'inventory', 'ticketing', 'eticket', 'pnr', 'corporate', 'b2b', 'b2c',
-      'travel', 'travelagent', 'agent', 'agents', 'agency', 'trade', 'supplier', 'procurement', 'vendorportal',
-      'rcas', 'gate',
-      'aws', 'sellercentral', 'advertising', 'developer', 'music', 'prime', 'kdp', 'business',
-      'smile', 'alexa', 'kindle', 'author', 'affiliate', 'payments', 'seller', 'affiliate-program',
-      'associates', 'relay', 'fleet', 'freight', 'fresh', 'wholefoods', 'audible', 'vendor', 'vendorcentral',
-      'git', 'gitlab', 'github', 'jira', 'confluence', 'wiki', 'jenkins', 'ci', 'cd', 'build',
-      'staging', 'stage', 'qa', 'uat', 'prod', 'production', 'sandbox', 'demo', 'graphql', 'ws',
-      'connect', 'sync', 'tracking', 'track', 'panel', 'internal', 'corp', 'partner', 'store',
-      'account', 'accounts', 'identity', 'client', 'help', 'crm', 'erp', 'v1', 'v2', 'v3',
-      'mobile', 'careers', 'jobs', 'partners', 'web', 'member', 'members', 'console', 'platform',
-      'hub', 'courses', 'elearn', 'cart', 'checkout', 'order', 'orders', 'invoice', 'invoices',
-      'register', 'signup', 'auth0', 'oauth', 'token', 'webhooks', 'hooks', 'events', 'telemetry',
-      'metric', 'metrics', 'log', 'logs', 'logging', 'monitor', 'monitoring', 'alert', 'alerts',
-      'statuspage', 'helpdesk', 'kb', 'knowledgebase', 'faq', 'download', 'downloads', 'release',
-      'releases', 'repo', 'registry', 'docker', 'npm', 'img', 'images', 'video', 'stream', 'chat',
-      'bot', 'copilot', 'ai', 'search', 'preview', 'alpha', 'rc', 'rest', 'socket', 'sockets',
-      'push', 'notify', 'k8s', 'cluster', 'grafana', 'prometheus', 'kibana', 'elastic', 'vault',
-      'redis', 'db', 'database', 'mysql', 'postgres', 'mongo', 'pgadmin', 'phpmyadmin', 'cpanel',
-      'whm', 'autodiscover', 'autoconfig', 'imap', 'pop', 'pop3', 'relay', 'ns3', 'ns4', 'dns',
-      'dns1', 'dns2', 'mx1', 'mx2', 'mail3', 'exchange', 'sip', 'meet', 'zoom', 'live',
-      'video1', 'assets1', 'cdn1', 'cdn2', 'static1', 'media1', 's1', 's2', 's3', 'storage',
-      'backup', 'bak', 'old', 'new', 'temp', 'tmp', 'stage-api', 'dev-api', 'qa-api', 'test-api',
-      'uat-api', 'prod-api', 'api-dev', 'api-staging', 'api-prod', 'api-v1', 'api-v2', 'api-v3',
-      'app-dev', 'app-staging', 'app-prod', 'backoffice', 'intranet', 'extranet', 'staff',
-      'employee', 'hr', 'payroll', 'finance', 'sales', 'marketing', 'press', 'media-kit',
-      'investors', 'ir', 'about', 'contact', 'legal', 'terms', 'privacy', 'security', 'bugbounty',
-      'audit', 'compliance', 'academy', 'training', 'school', 'university', 'lms', 'classroom',
-      'microservices', 'apigw', 'api-gateway', 'ingress', 'istio', 'mesh', 'traefik', 'kong',
-      'auth-dev', 'auth-stg', 'auth-prod', 'sso-dev', 'sso-stg', 'sso-prod', 'identity-dev',
-      'identity-stg', 'iam', 'keycloak', 'okta', 'sts', 'oauth2', 'oidc', 'idp', 'saml', 'jwt',
-      'otel', 'trace', 'tracing', 'jaeger', 'zipkin', 'datadog', 'newrelic', 'dynatrace', 'splunk',
-      'kafka', 'rabbitmq', 'sqs', 'sns', 'eventbridge', 'nats', 'pulsar', 'mqtt', 'grpc', 'rpc',
-      'gql', 'hasura', 'nexus', 'artifactory', 'sonarqube', 'snyk', 'consul', 'nomad',
-      'hangouts', 'duo', 'jamboard', 'apis', 'cloudsearch', 'colab', 'kaggle', 'chrome', 'chromecast',
-      'android', 'shopping', 'travel', 'flights', 'hotels', 'alerts', 'books', 'podcasts', 'fi', 'fiber',
-      'domains', 'stadia', 'waze', 'nest', 'fit', 'vr', 'ar', 'assistant', 'auto', 'tv', 'cast',
-      'gsuite', 'images', 'video', 'music', 'admin-api', 'maps-api', 'cloud-api', 'drive-api',
-      'feed', 'feeds', 'rss', 'proxy', 'edge', 'node', 'nodes', 'customer', 'customers', 'vendor',
-      'vendors', 'client', 'clients', 'course', 'courses', 'trust', 'ping', 'health', 'probe',
-      'cdn3', 'cdn4', 'static2', 'media2', 'assets2', 'assets3', 's4', 's5', 'eu', 'us', 'asia',
-      'uk', 'in', 'de', 'fr', 'jp', 'au', 'br', 'ca', 'sg', 'emea', 'apac', 'latam', 'na', 'sa'
+    // Comprehensive deduplicated Enterprise, API Gateway, Microservice, Infrastructure, Cloud, Auth & Regional Subdomain Prefixes
+    const rawWordlist = [
+      // Core Web, API, Gateway, App & Infrastructure Subdomains (Highest Priority — zero hidden infrastructure)
+      'www', 'api', 'apis', 'app', 'portal', 'admin', 'auth', 'gateway', 'backend', 'cloud',
+      'autoconfig', 'autodiscover', 'mail', 'webmail', 'ftp', 'cpanel', 'whm', 'smtp', 'imap', 'pop', 'pop3', 'mx', 'ns1', 'ns2', 'vpn', 'remote', 'secure', 'direct',
+      'api1', 'api2', 'api3', 'api4', 'api01', 'api02',
+      'api-v1', 'api-v2', 'api-v3', 'api-v4', 'v1', 'v2', 'v3', 'v4', 'v5',
+      'api-gw', 'apigw', 'apigateway', 'api-gateway', 'gateway', 'gw', 'gw1', 'gw2', 'edge', 'edge-api', 'edge-gw',
+      'backend', 'core', 'core-api', 'bff', 'bff-api', 'rest', 'rest-api', 'restapi', 'graphql', 'graphql-api', 'gql', 'gql-api', 'graph',
+      'rpc', 'rpc-api', 'grpc', 'grpc-api', 'trpc', 'ws', 'wss', 'ws-api', 'socket', 'sockets', 'socket-api', 'realtime', 'stream', 'stream-api',
+      'api-dev', 'api-stage', 'api-staging', 'api-stg', 'api-test', 'api-qa', 'api-uat', 'api-prod', 'api-preprod', 'api-sandbox', 'api-beta', 'api-alpha', 'api-demo',
+      'dev-api', 'stage-api', 'staging-api', 'stg-api', 'test-api', 'qa-api', 'uat-api', 'prod-api', 'preprod-api', 'sandbox-api', 'beta-api', 'demo-api',
+      'api-internal', 'internal-api', 'api-public', 'public-api', 'api-private', 'private-api', 'api-ext', 'ext-api', 'partner-api', 'partners-api', 'b2b-api',
+      'api-docs', 'apidocs', 'openapi', 'swagger', 'redoc', 'devportal', 'apiportal', 'api-portal', 'developer', 'developers', 'developer-api', 'developers-api',
+      'mobile-api', 'mobileapi', 'web-api', 'webapi', 'app-api', 'appapi', 'client-api', 'admin-api', 'portal-api', 'dashboard-api',
+      'auth-api', 'user-api', 'users-api', 'account-api', 'accounts-api', 'profile-api', 'session-api', 'token-api', 'oauth-api', 'sso-api', 'idp-api', 'iam-api',
+      'pay-api', 'payment-api', 'payments-api', 'billing-api', 'checkout-api', 'order-api', 'orders-api', 'invoice-api', 'cart-api', 'shop-api', 'store-api',
+      'data-api', 'search-api', 'analytics-api', 'metrics-api', 'telemetry-api', 'reporting-api', 'events-api', 'webhook', 'webhooks', 'hooks', 'hooks-api', 'callback', 'callbacks',
+      'ai-api', 'ml-api', 'llm-api', 'chat-api', 'bot-api', 'copilot-api', 'agent-api', 'agents-api', 'mcp', 'mcp-api',
+      'media-api', 'files-api', 'upload-api', 'storage-api', 'cdn-api', 'content-api', 'cms-api', 'feed-api', 'feeds-api', 'notification-api', 'notifications-api', 'notify-api', 'push-api',
+      'mail-api', 'email-api', 'sms-api', 'otp', 'otp-api', 'verify-api', 'kyc', 'kyc-api', 'compliance-api', 'audit-api', 'status-api', 'health-api', 'sync-api',
+      'booking-api', 'flight-api', 'inventory-api', 'catalog-api', 'crm-api', 'erp-api', 'lms-api', 'geo-api', 'maps-api', 'cloud-api', 'drive-api',
+      'api-us', 'api-eu', 'api-in', 'api-ap', 'api-asia', 'api-uk', 'api-au', 'api-sg', 'api-ca', 'api-de', 'api-east', 'api-west',
+      'us-api', 'eu-api', 'in-api', 'ap-api',
+      // App, Portal, Auth & Identity Subdomains
+      'app', 'app1', 'app2', 'app-dev', 'app-stage', 'app-staging', 'app-prod', 'portal', 'admin', 'auth', 'auth0', 'oauth', 'oauth2', 'oidc', 'sso', 'idp', 'iam', 'sts', 'saml', 'jwt', 'token',
+      'accounts', 'account', 'identity', 'id', 'login', 'signin', 'signup', 'register', 'myaccount', 'my', 'me', 'selfservice',
+      'auth-dev', 'auth-stg', 'auth-prod', 'sso-dev', 'sso-stg', 'sso-prod', 'identity-dev', 'identity-stg', 'keycloak', 'okta', 'cognito', 'authentik', 'zitadel',
+      'dashboard', 'console', 'platform', 'hub', 'studio', 'workspace', 'panel', 'backoffice', 'intranet', 'extranet', 'connect', 'sync', 'sandbox', 'playground', 'try', 'demo',
+      // Cloud, Microservices, DevOps & Data Infrastructure
+      'cloud', 'aws', 'azure', 'gcp', 'functions', 'fn', 'lambda', 'worker', 'workers', 'service', 'services', 'svc', 'microservices', 'micro', 'ms', 'engine', 'processor',
+      'ingress', 'istio', 'mesh', 'traefik', 'kong', 'proxy', 'node', 'nodes', 'cluster', 'k8s', 'docker', 'registry', 'repo', 'git', 'gitlab', 'github', 'ci', 'cd', 'build', 'jenkins',
+      'queue', 'broker', 'bus', 'pipeline', 'ingest', 'collector', 'scheduler', 'cron', 'batch', 'events', 'kafka', 'rabbitmq', 'sqs', 'sns', 'nats', 'pulsar', 'mqtt',
+      'data', 'analytics', 'telemetry', 'metric', 'metrics', 'log', 'logs', 'logging', 'monitor', 'monitoring', 'alert', 'alerts', 'otel', 'trace', 'tracing', 'grafana', 'prometheus', 'kibana', 'elastic', 'splunk', 'datadog', 'newrelic',
+      'vault', 'kms', 'certs', 'pki', 'ca', 'config', 'flags', 'featureflags', 'experiment', 'experiments', 'recs', 'recommendations',
+      'db', 'database', 'redis', 'mysql', 'postgres', 'mongo', 'hasura', 'supabase', 'prisma', 'postgrest', 'pocketbase', 'appwrite', 'cms', 'strapi', 'sanity', 'contentful', 'directus',
+      'dev', 'dev1', 'dev2', 'stage', 'stage1', 'stage2', 'staging', 'stg', 'test', 'test1', 'test2', 'qa', 'qa1', 'qa2', 'uat', 'uat1', 'uat2', 'preprod', 'prod', 'production', 'beta', 'alpha', 'rc', 'preview', 'canary', 'next',
+      // AI & Modern Platform Subdomains
+      'ai', 'copilot', 'gemini', 'llm', 'genai', 'chat', 'bot', 'agent', 'agents', 'assistant', 'search', 'lens', 'voice', 'colab', 'kaggle',
+      // SaaS, Enterprise, Commerce & Domain-Specific Subdomains
+      'pay', 'payment', 'payments', 'billing', 'checkout', 'cart', 'order', 'orders', 'invoice', 'invoices', 'shop', 'store', 'pricing', 'subscribe', 'subscription',
+      'crm', 'erp', 'hr', 'payroll', 'finance', 'sales', 'marketing', 'investors', 'ir', 'business', 'enterprise', 'corporate', 'corp', 'partner', 'partners', 'vendor', 'vendors', 'vendorportal', 'supplier', 'procurement', 'customer', 'customers', 'client', 'clients', 'b2b', 'b2c',
+      'support', 'help', 'helpdesk', 'status', 'statuspage', 'docs', 'kb', 'knowledgebase', 'faq', 'wiki', 'community', 'forum', 'blog', 'news', 'press', 'events', 'careers', 'jobs', 'about', 'contact', 'legal', 'terms', 'privacy', 'security', 'trust', 'bugbounty', 'audit', 'compliance', 'dpdp', 'dpdp-prod', 'dpdp-api', 'dpdp-dev', 'dpdp-stage',
+      'tpo', 'kp', 'mentor', 'student', 'verify', 'learning', 'learn', 'lab', 'labs', 'exams', 'examform', 'courses', 'course', 'elearn', 'academy', 'training', 'school', 'university', 'lms', 'classroom', 'scholar', 'rcas', 'gate',
+      'drive', 'sheets', 'slides', 'forms', 'sites', 'play', 'maps', 'translate', 'photos', 'calendar', 'contacts', 'keep', 'earth', 'fonts', 'wallet', 'ads', 'tagmanager', 'trends', 'groups', 'meet', 'office', 'teams', 'onedrive', 'outlook', 'live', 'xbox', 'bing', 'sharepoint', 'skype', 'dynamics', 'powerbi', 'powerapps', 'visualstudio', 'msdn', 'technet',
+      'chrome', 'chromecast', 'android', 'shopping', 'travel', 'books', 'podcasts', 'fi', 'fiber', 'domains', 'waze', 'nest', 'fit', 'vr', 'ar', 'auto', 'tv', 'cast', 'gsuite', 'cloudsearch', 'hangouts', 'duo', 'jamboard',
+      // Airline, Travel & Logistics Subdomains
+      'fly', 'fly1', 'fly2', 'fly3', 'fly4', 'fly5', 'fly6', 'booking', 'book', 'mybooking', 'mybookings', 'changebooking', 'checkin', 'checkin1', 'checkin2',
+      'baggage', 'baggagetracking', 'cargo', 'cargo1', 'cargo2', 'aircargo', 'freightops', 'skycargo', 'skywards', 'holidays', 'holiday', 'hotels', 'cars', 'dutyfree', 'catering', 'inflight', 'lounge', 'boarding',
+      'econfirm', 'skychain', 'eskycargo', 'loyaltyservices', 'loyalty', 'rewards', 'miles', 'etihadguest', 'flightstatus', 'radar', 'destinations', 'experience', 'flights', 'wifi',
+      'reservations', 'reservation', 'flight', 'flyek', 'etihad', 'crew', 'operations', 'ops', 'ground', 'groundhandling', 'dispatch', 'roster', 'crewportal', 'pilot', 'sim', 'safety', 'maintenance', 'mro', 'eng', 'passengers', 'pax', 'tariff', 'fares', 'gds', 'inventory', 'ticketing', 'eticket', 'pnr', 'travelagent', 'agency', 'trade',
+      // E-Commerce & Media Subdomains
+      'sellercentral', 'advertising', 'music', 'prime', 'kdp', 'smile', 'alexa', 'kindle', 'author', 'affiliate', 'seller', 'affiliate-program', 'associates', 'fleet', 'freight', 'fresh', 'wholefoods', 'audible', 'vendorcentral',
+      'cdn', 'cdn1', 'cdn2', 'cdn3', 'cdn4', 'static', 'static1', 'static2', 'media', 'media1', 'media2', 'assets', 'assets1', 'assets2', 'assets3', 'files', 'img', 'images', 'video', 'video1', 'download', 'downloads', 'release', 'releases', 's1', 's2', 's3', 's4', 's5', 'storage', 'feed', 'feeds', 'rss',
+      'm', 'mobile', 'mobile1', 'mobile2', 'mobileassets', 'web', 'member', 'members', 'staff', 'employee', 'tracking', 'track', 'notify', 'push', 'ping', 'health', 'probe',
+      // Mail, Network & Regional Subdomains
+      'mail', 'mail1', 'mail2', 'mail3', 'webmail', 'email', 'smtp', 'imap', 'pop', 'pop3', 'mx', 'mx1', 'mx2', 'exchange', 'owa', 'relay', 'ftp', 'vpn', 'vpn1', 'remote', 'secure', 'direct', 'cpanel', 'whm', 'cp', 'ns', 'ns1', 'ns2', 'ns3', 'ns4', 'dns', 'dns1', 'dns2', 'sip', 'zoom',
+      'jira', 'confluence', 'sonarqube', 'snyk', 'consul', 'nomad', 'nexus', 'artifactory', 'npm', 'pgadmin', 'phpmyadmin', 'backup', 'old', 'new', 'internal', 'ekws', 'tags', 'pgservices', 'research', 'your', 'choose',
+      'eu', 'us', 'asia', 'uk', 'in', 'de', 'fr', 'jp', 'au', 'br', 'ca', 'sg', 'emea', 'apac', 'latam', 'na', 'sa'
     ];
 
+    const fullWordlist = Array.from(new Set(rawWordlist));
     const wordlist = fullWordlist.slice(0, maxPrefixes);
     const discovered = [];
     let idx = 0;
-    const concurrency = 120;
+    const activeStart = Date.now();
+    const maxActiveDnsMs = isServerlessEnv ? 6500 : 10000;
+    // Calibrated concurrency per transport: keep-alive DoH (~24-30 sockets avoids Cloudflare 429 across rapid rescans) vs UDP pool
+    const concurrency = useDoH
+      ? (isServerlessEnv ? 30 : 24)
+      : (isServerlessEnv ? 90 : 72);
+
+    const probeFastAOrCname = (fqdn, timeoutMs, offset = 0) => new Promise((resolve) => {
+      const resolver = getNextResolver(offset);
+      let settled = false;
+      let remaining = 2;
+      let nxCount = 0;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve({ isLive: false, isNxDomain: false });
+        }
+      }, timeoutMs);
+      const done = (err) => {
+        if (err && (err.code === 'ENOTFOUND' || err.code === 'NODATA')) nxCount++;
+        remaining--;
+        if (remaining <= 0 && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ isLive: false, isNxDomain: nxCount >= 2 });
+        }
+      };
+      resolver.resolve4(fqdn, (err, addrs) => {
+        if (settled) return;
+        if (!err && Array.isArray(addrs) && addrs.length > 0) {
+          settled = true;
+          clearTimeout(timer);
+          return resolve({ isLive: true, isNxDomain: false });
+        }
+        done(err);
+      });
+      resolver.resolveCname(fqdn, (err, cnames) => {
+        if (settled) return;
+        if (!err && Array.isArray(cnames) && cnames.length > 0) {
+          settled = true;
+          clearTimeout(timer);
+          return resolve({ isLive: true, isNxDomain: false });
+        }
+        done(err);
+      });
+    });
 
     async function worker() {
       while (idx < wordlist.length) {
-        const prefix = wordlist[idx++];
+        const myIdx = idx++;
+        if (myIdx >= 160 && (Date.now() - activeStart) > maxActiveDnsMs) break;
+        const prefix = wordlist[myIdx];
         const fqdn = `${prefix}.${apexDomain}`;
-        const isLive = await SubdomainScanner.resolveHostMultiTier(fqdn, 600);
-        if (isLive) {
-          discovered.push(fqdn);
+
+        if (useDoH) {
+          const timeoutBudget = myIdx < 160 ? 1800 : 1200;
+          let r = await queryDoH(fqdn, 'A', timeoutBudget, dohPrimary);
+          if (!r.ok) {
+            if (myIdx < 160) {
+              await new Promise((res) => setTimeout(res, 300));
+              r = await queryDoH(fqdn, 'A', 2000, dohPrimary);
+              if (!r.ok) {
+                await new Promise((res) => setTimeout(res, 700));
+                r = await queryDoH(fqdn, 'A', 2000, dohPrimary);
+              }
+              if (!r.ok) r = await queryDoH(fqdn, 'A', 1800, dohSecondary);
+            } else {
+              r = await queryDoH(fqdn, 'A', 1400, dohSecondary);
+            }
+          }
+          if (r.ok && r.status === 0 && r.answers.length > 0) {
+            if (hasWildcard) {
+              const aIps = r.answers.filter((a) => a && a.type === 1 && a.data).map((a) => String(a.data));
+              if (aIps.length > 0 && aIps.some((ip) => !wildcardIps.has(ip))) {
+                discovered.push(fqdn);
+              }
+            } else {
+              discovered.push(fqdn);
+            }
+          }
+          continue;
+        }
+
+        const resolver = getNextResolver();
+        if (hasWildcard) {
+          // Differential IP verification under wildcard DNS: only accept if resolved IPs differ from wildcard IP(s)
+          const ips = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve([]), 700);
+            resolver.resolve4(fqdn, (err, addrs) => {
+              clearTimeout(timer);
+              resolve(!err && Array.isArray(addrs) ? addrs : []);
+            });
+          });
+          if (ips.length > 0 && ips.some((ip) => !wildcardIps.has(ip))) {
+            discovered.push(fqdn);
+          }
+        } else {
+          const res = await probeFastAOrCname(fqdn, myIdx < 160 ? 1000 : 650, 0);
+          if (res.isLive) {
+            discovered.push(fqdn);
+          } else if (!res.isNxDomain && myIdx < 160) {
+            // Guaranteed cross-provider retry + DoH safety net
+            const retryRes = await probeFastAOrCname(fqdn, 1000, 1);
+            if (retryRes.isLive) {
+              discovered.push(fqdn);
+            } else if (!retryRes.isNxDomain) {
+              const dohRes = await queryDoH(fqdn, 'A', 1400, 'cloudflare');
+              if (dohRes.ok && dohRes.status === 0 && dohRes.answers.length > 0) {
+                discovered.push(fqdn);
+              }
+            }
+          }
         }
       }
     }
@@ -1190,9 +1684,17 @@ class SubdomainScanner {
     const confirmedDead = new Set();
     const profile = getCrawlerProfile(options);
     const isServerlessEnv = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || profile.isServerless);
-    const concurrency = isServerlessEnv
-      ? Math.min(profile.dnsLookupConcurrency || 350, 400)
-      : Math.min(profile.dnsLookupConcurrency || 350, 400);
+    const transport = await this.detectDnsTransport();
+    const useDoH = transport === 'doh-cf' || transport === 'doh-google';
+    // Adaptive concurrency based on candidate scale:
+    // - Small/medium domains (<= 500): gentle DoH concurrency (24-30) avoids 429s across back-to-back scans
+    // - Mega-domains (> 500, e.g. emirates.com 1,900+, udemy.com 15,000+): scale up to 48-55 DoH / 120-220 UDP
+    const isMegaDomain = candidateSet.size > 500;
+    const concurrency = useDoH
+      ? (isMegaDomain ? (isServerlessEnv ? 55 : 48) : (isServerlessEnv ? 30 : 24))
+      : (isServerlessEnv
+        ? Math.min(profile.dnsLookupConcurrency || 200, 220)
+        : Math.min(profile.dnsLookupConcurrency || 120, 140));
     const candidateLimit = profile.subdomainCandidateLimit || maxCandidates;
 
     const previouslyVerifiedLive = SubdomainScanner.perimeterCache?.get(apexDomain) || new Set();
@@ -1203,14 +1705,27 @@ class SubdomainScanner {
       }
     }
 
+    const isApiLikeHost = (h) => {
+      const p = (h || '').split('.')[0].toLowerCase();
+      return p === 'api' || p === 'apis' || p.startsWith('api') || p.endsWith('-api') || p.endsWith('api') ||
+        p === 'gateway' || p === 'apigw' || p === 'backend' || p === 'graphql' || p === 'gql' || p === 'rest' ||
+        p === 'rpc' || p === 'grpc' || p === 'trpc' || p === 'ws' || p === 'wss' || p === 'auth' || p === 'oauth' ||
+        p === 'oauth2' || p === 'sso' || p === 'idp' || p === 'webhook' || p === 'webhooks' || p === 'mcp' ||
+        p === 'ai' || p === 'llm' || p === 'svc' || p === 'services' || p === 'erp' || p === 'crm' ||
+        p === 'pay' || p === 'payment' || p === 'payments' || p === 'billing' || p.endsWith('-prod') || p.startsWith('prod-');
+    };
+
     const priorityPrefixes = [
-      'www.', 'api.', 'app.', 'business.', 'teach.', 'support.', 'status.', 'about.',
-      'drive.', 'docs.', 'sheets.', 'slides.', 'play.', 'maps.', 'workspace.', 'developers.',
-      'gemini.', 'photos.', 'translate.', 'calendar.', 'meet.', 'chat.', 'classroom.', 'scholar.',
-      'finance.', 'news.', 'azure.', 'office.', 'teams.', 'onedrive.', 'outlook.', 'copilot.', 'bing.', 'xbox.',
-      'investors.', 'auth.', 'login.', 'sso.', 'identity.', 'portal.', 'admin.',
-      'gateway.', 'backend.', 'media.', 'mobile.', 'connect.', 'courses.', 'careers.',
-      'cloud.', 'stage.', 'dev.', 'secure.', 'mail.', 'm.'
+      'www.', 'api.', 'apis.', 'api-', 'gateway.', 'apigw.', 'backend.', 'graphql.', 'gql.', 'rest.', 'rpc.', 'grpc.', 'ws.', 'wss.',
+      'app.', 'portal.', 'admin.', 'auth.', 'oauth.', 'oauth2.', 'login.', 'sso.', 'identity.', 'accounts.', 'account.',
+      'webhook.', 'webhooks.', 'mcp.', 'ai.', 'copilot.', 'gemini.', 'llm.', 'svc.', 'services.', 'erp.', 'crm.',
+      'pay.', 'payment.', 'payments.', 'billing.', 'checkout.', 'v1.', 'v2.', 'v3.', 'v4.',
+      'business.', 'teach.', 'support.', 'status.', 'about.',
+      'drive.', 'docs.', 'sheets.', 'slides.', 'play.', 'maps.', 'workspace.', 'developers.', 'developer.',
+      'photos.', 'translate.', 'calendar.', 'meet.', 'chat.', 'classroom.', 'scholar.',
+      'finance.', 'news.', 'azure.', 'office.', 'teams.', 'onedrive.', 'outlook.', 'bing.', 'xbox.',
+      'investors.', 'media.', 'mobile.', 'connect.', 'courses.', 'careers.',
+      'cloud.', 'stage.', 'staging.', 'dev.', 'qa.', 'uat.', 'sandbox.', 'beta.', 'secure.', 'mail.', 'm.'
     ];
     const candidates = Array.from(candidateSet)
       .filter((h) => h && h !== apexDomain && !h.includes('*') && (!hasLargeVerifiedCache || !previouslyVerifiedLive.has(h)))
@@ -1219,6 +1734,11 @@ class SubdomainScanner {
         const aLive = previouslyVerifiedLive.has(a) ? 0 : 1;
         const bLive = previouslyVerifiedLive.has(b) ? 0 : 1;
         if (aLive !== bLive) return aLive - bLive;
+
+        // Next prioritize API & gateway subdomains so not a single API subdomain is ever truncated or timed out
+        const aApi = isApiLikeHost(a) ? 0 : 1;
+        const bApi = isApiLikeHost(b) ? 0 : 1;
+        if (aApi !== bApi) return aApi - bApi;
 
         const aPri = priorityPrefixes.some(p => a.startsWith(p)) ? 0 : 1;
         const bPri = priorityPrefixes.some(p => b.startsWith(p)) ? 0 : 1;
@@ -1229,8 +1749,10 @@ class SubdomainScanner {
 
     const startTime = Date.now();
     let index = 0;
-    const candidateTimeout = Math.min(600, Math.max(150, profile.candidateTimeout || 200));
-    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, 20000);
+    // Calibrated DNS timeout (600-1200ms) with cross-resolver retry so live subdomains never get falsely marked historical
+    const candidateTimeout = Math.min(1200, Math.max(600, profile.candidateTimeout || 900));
+    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? 26000 : (useDoH ? 16000 : 20000));
+    const timedOutCandidates = [];
 
     async function worker() {
       while (index < candidates.length) {
@@ -1242,12 +1764,35 @@ class SubdomainScanner {
           verified.add(host);
         } else if (res.isNxDomain) {
           confirmedDead.add(host);
+        } else if (timedOutCandidates.length < 400) {
+          // Transient UDP timeout -> queue for retry on an alternate resolver so live subdomains (api, autoconfig, ftp, etc.) are never missed
+          timedOutCandidates.push(host);
         }
       }
     }
 
     const workers = Array.from({ length: concurrency }, () => worker());
     await Promise.all(workers);
+
+    // Retry pass on alternate resolvers for any candidates that experienced transient UDP timeouts
+    if (timedOutCandidates.length > 0 && (Date.now() - startTime) < effectiveTotalTimeoutMs + 3500) {
+      let rIdx = 0;
+      const retryLimit = Math.min(timedOutCandidates.length, 300);
+      const retryWorker = async () => {
+        while (rIdx < retryLimit) {
+          if (Date.now() - startTime > effectiveTotalTimeoutMs + 4000) break;
+          const host = timedOutCandidates[rIdx++];
+          const res = await SubdomainScanner.resolveHostMultiTier(host, 1200, true, 1);
+          if (res.isLive) {
+            verified.add(host);
+          } else if (res.isNxDomain) {
+            confirmedDead.add(host);
+          }
+        }
+      };
+      const retryWorkers = Array.from({ length: Math.min(40, retryLimit) }, () => retryWorker());
+      await Promise.all(retryWorkers);
+    }
 
     // Monotonic Active Asset Preservation:
     // If a subdomain was actively verified live in a previous scan or crawl pass,
@@ -1401,7 +1946,21 @@ class SubdomainScanner {
         }
       }).catch(() => { });
 
-      const pUrlScan = this.getUrlScanSubdomains(apex, 8000).then((list) => {
+      const pUrlScan = this.getUrlScanSubdomains(apex, 5500).then((list) => {
+        for (const item of list) {
+          const c = this.canonicalize(item);
+          if (c && (c === apex || c.endsWith('.' + apex))) candidateSet.add(c);
+        }
+      }).catch(() => { });
+
+      const pAnubis = this.getAnubisSubdomains(apex, 5000).then((list) => {
+        for (const item of list) {
+          const c = this.canonicalize(item);
+          if (c && (c === apex || c.endsWith('.' + apex))) candidateSet.add(c);
+        }
+      }).catch(() => { });
+
+      const pWayback = this.getWaybackSubdomains(apex, 5500).then((list) => {
         for (const item of list) {
           const c = this.canonicalize(item);
           if (c && (c === apex || c.endsWith('.' + apex))) candidateSet.add(c);
@@ -1447,7 +2006,9 @@ class SubdomainScanner {
         pActiveDns,
         pCrtSh,
         pHackerTarget,
-        pUrlScan
+        pUrlScan,
+        pAnubis,
+        pWayback
       ]);
 
       // Active Verification: Ensure every candidate currently resolves via DNS

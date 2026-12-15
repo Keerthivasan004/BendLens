@@ -292,6 +292,7 @@ class UniversalApiCrawler {
     let normalChunksCount = 0;
     let projectName = hostname;
     let pageTitle = '';
+    let wasGeoOrVpnBlocked = false;
     let discoveryStrategy = isNormalOnly ? 'standard_chunk_crawler' : 'deep_chunk_crawler';
 
     // Early trigger for multi-signal subdomain perimeter discovery and legal compliance documents
@@ -314,7 +315,7 @@ class UniversalApiCrawler {
           customHeaders,
           html: options.preloadedHtml,
           discoveredSubdomains: backendDomains,
-          allowStatutoryFallback: true
+          allowStatutoryFallback: false
         });
       } catch (_legalEarlyErr) { }
     }
@@ -343,6 +344,9 @@ class UniversalApiCrawler {
       let ptrRecords = [];
       try {
         const dns = require('dns').promises;
+        const transport = await SubdomainScanner.detectDnsTransport().catch(() => 'udp');
+        const useDoH = transport === 'doh-cf' || transport === 'doh-google';
+        const dohProvider = transport === 'doh-google' ? 'google' : 'cloudflare';
         const configurePublicResolver = () => {
           const resolver = new (require('dns').promises.Resolver)();
           if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
@@ -360,8 +364,17 @@ class UniversalApiCrawler {
           new Promise((resolve) => setTimeout(() => resolve(fallbackVal), ms))
         ]);
         const dnsRes = await Promise.allSettled([
-          withDnsTimeout(dns.lookup(hostname, { all: true }), 1500, []),
+          withDnsTimeout(dns.lookup(hostname, { all: true }), 1200, []),
           withDnsTimeout((async () => {
+            if (useDoH) {
+              const r = await SubdomainScanner.queryDoH(hostname, 'CNAME', 1200, dohProvider);
+              let cnames = (r.answers || []).filter(a => a && a.type === 5 && a.data).map(a => String(a.data).replace(/\.$/, ''));
+              if (cnames.length === 0 && !hostname.startsWith('www.')) {
+                const r2 = await SubdomainScanner.queryDoH(`www.${hostname}`, 'CNAME', 1000, dohProvider);
+                cnames = (r2.answers || []).filter(a => a && a.type === 5 && a.data).map(a => String(a.data).replace(/\.$/, ''));
+              }
+              return cnames;
+            }
             const resolver = configurePublicResolver();
             let cnames = [];
             try {
@@ -374,15 +387,20 @@ class UniversalApiCrawler {
               }
             }
             return cnames;
-          })(), 1500, []),
+          })(), 1300, []),
           withDnsTimeout((async () => {
+            if (useDoH) {
+              const apex = SubdomainScanner.getApexDomain(hostname) || hostname;
+              const r = await SubdomainScanner.queryDoH(apex, 'NS', 1200, dohProvider);
+              return (r.answers || []).filter(a => a && a.type === 2 && a.data).map(a => String(a.data).replace(/\.$/, ''));
+            }
             const resolver = configurePublicResolver();
             try {
               return await resolver.resolveNs(hostname);
             } catch {
               return [];
             }
-          })(), 1500, [])
+          })(), 1300, [])
         ]);
         if (dnsRes && dnsRes[0]?.status === 'fulfilled') {
           const val = dnsRes[0].value;
@@ -400,9 +418,9 @@ class UniversalApiCrawler {
         if (dnsRes && dnsRes[2]?.status === 'fulfilled' && Array.isArray(dnsRes[2].value)) {
           nsRecords = dnsRes[2].value;
         }
-        if (resolvedIp) {
+        if (resolvedIp && !useDoH) {
           const ptrResolver = configurePublicResolver();
-          ptrRecords = await withDnsTimeout(ptrResolver.reverse(resolvedIp), 800, []);
+          ptrRecords = await withDnsTimeout(ptrResolver.reverse(resolvedIp), 600, []);
         }
       } catch {
         // Safe non-blocking fallback
@@ -503,8 +521,14 @@ class UniversalApiCrawler {
             const jinaUrl = `https://r.jina.ai/${href}`;
             const jinaRes = await this.safeFetch(jinaUrl, { timeout: gatewayTimeout, customHeaders: { 'X-Return-Format': 'html' }, context: 'document' });
             const jinaLower = (jinaRes.text || '').toLowerCase();
+            if (jinaLower.includes('access is blocked due to vpn') || jinaLower.includes('unsupported location') || jinaLower.includes('<title>access restricted</title>')) {
+              wasGeoOrVpnBlocked = true;
+            }
             const isJinaChallenged = this.isFirewallBlocked(jinaRes) ||
               jinaLower.includes('<title>just a moment...</title>') ||
+              jinaLower.includes('<title>access restricted</title>') ||
+              jinaLower.includes('access is blocked due to vpn') ||
+              jinaLower.includes('unsupported location') ||
               jinaLower.includes('target url returned error 403') ||
               jinaLower.includes('target url returned error 404') ||
               jinaLower.includes('target url returned error 503');
@@ -661,7 +685,22 @@ class UniversalApiCrawler {
 
           if (candidateWebSubs.length > 0) {
             const subProbes = await Promise.allSettled(
-              candidateWebSubs.map(subHost => this.safeFetch(`https://${subHost}`, { timeout: 4500, context: 'document' }))
+              candidateWebSubs.map(async (subHost, idx) => {
+                let res = await this.safeFetch(`https://${subHost}`, { timeout: 4500, context: 'document' });
+                if ((!res || !res.ok || this.isFirewallBlocked(res)) && idx < 3) {
+                  try {
+                    const jRes = await this.safeFetch(`https://r.jina.ai/https://${subHost}`, {
+                      timeout: 4500,
+                      customHeaders: { 'X-Return-Format': 'html' },
+                      context: 'document'
+                    });
+                    if (jRes && jRes.ok && jRes.text && jRes.text.length > 200 && !this.isFirewallBlocked(jRes)) {
+                      res = { ...jRes, headers: res?.headers || {} };
+                    }
+                  } catch { }
+                }
+                return res;
+              })
             );
             for (let i = 0; i < subProbes.length; i++) {
               const sp = subProbes[i];
@@ -1138,7 +1177,8 @@ class UniversalApiCrawler {
             targetUrl: canonicalTargetUrl,
             projectName,
             customHeaders,
-            discoveredSubdomains: backendDomains
+            discoveredSubdomains: backendDomains,
+            allowStatutoryFallback: false
           });
         }
       } catch (legalTriggerErr) {
@@ -1548,7 +1588,12 @@ class UniversalApiCrawler {
                 discoveredPages.add(relPath);
                 const normalized = this.normalizeApiPath(relPath);
                 if (normalized) {
-                  if (!allEndpoints.has(normalized)) allEndpoints.set(normalized, new Set(['GET']));
+                  const targetPath = u.hostname !== hostname ? `//${u.hostname}${normalized}` : normalized;
+                  if (!allEndpoints.has(targetPath)) allEndpoints.set(targetPath, new Set(['GET']));
+                  if (u.hostname !== hostname) {
+                    endpointSubdomainMap.set(targetPath, SubdomainScanner.canonicalize(u.hostname));
+                    verifiedApiRoutes.add(targetPath);
+                  }
                   this.extractEntitiesFromPath(normalized, distinctEntities);
                 }
               }
@@ -1581,7 +1626,7 @@ class UniversalApiCrawler {
       while ((ism = inlineScriptRegex.exec(html)) !== null) {
         const inlineCode = ism[1];
         if (inlineCode && inlineCode.length > 20) {
-          this.extractEndpointsFromCode(inlineCode, href, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: false, verifiedApiRoutes, discoveredPages, endpointSubdomainMap });
+          this.extractEndpointsFromCode(inlineCode, href, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: false, verifiedApiRoutes, discoveredPages, endpointSubdomainMap, codeReferencedBackendDomains, addDiscoveredSubdomain });
         }
       }
 
@@ -1620,7 +1665,30 @@ class UniversalApiCrawler {
       // -----------------------------------------------------------------------
       const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
       const maxNormalChunks = maxChunks;
-      const chunkTimeout = isServerless ? 6000 : 8000;
+      const chunkTimeout = isServerless ? 4000 : 4500;
+      const chunkWorkerConcurrency = isServerless ? Math.min(concurrency, 36) : Math.min(concurrency, 28);
+
+      // Continuous sliding worker pool: eliminates lockstep batch straggler stalls when crawling 100-1000+ JS chunks
+      const runSlidingChunkPool = (queue, maxWorkers, shouldContinue, handleItem) => new Promise((resolve) => {
+        let active = 0;
+        const pump = () => {
+          while (active < maxWorkers && queue.length > 0 && shouldContinue()) {
+            const item = queue.shift();
+            if (!item) continue;
+            active++;
+            Promise.resolve(handleItem(item))
+              .catch(() => { })
+              .finally(() => {
+                active--;
+                pump();
+              });
+          }
+          if (active === 0 && (queue.length === 0 || !shouldContinue())) {
+            resolve();
+          }
+        };
+        pump();
+      });
 
       // Helper: Priority sort for high-yield code modules (roles, pages, stores, apis)
       const isPriorityChunkUrl = (u) => {
@@ -1636,18 +1704,18 @@ class UniversalApiCrawler {
           l.includes('privacy') || l.includes('terms') || l.includes('legal');
       };
 
-
-      while (normalQueue.length > 0 && visitedUrls.size < maxNormalChunks && (Date.now() - startTime < maxCrawlTimeMs * (isServerless ? 0.65 : 0.5))) {
-
-        const batch = normalQueue.splice(0, concurrency);
-        await Promise.all(batch.map(async (url) => {
+      await runSlidingChunkPool(
+        normalQueue,
+        chunkWorkerConcurrency,
+        () => visitedUrls.size < maxNormalChunks && (Date.now() - startTime < maxCrawlTimeMs * (isServerless ? 0.65 : 0.5)),
+        async (url) => {
           if (visitedUrls.has(url)) return;
           visitedUrls.add(url);
 
           let scriptRes = await this.safeFetch(url, { timeout: chunkTimeout, customHeaders, context: 'script', origin });
           if (!scriptRes.ok && (scriptRes.status === 0 || scriptRes.status === 429 || scriptRes.status >= 500)) {
-            await new Promise(r => setTimeout(r, 150));
-            scriptRes = await this.safeFetch(url, { timeout: isServerless ? 6000 : 8000, customHeaders, context: 'script', origin });
+            await new Promise(r => setTimeout(r, 120));
+            scriptRes = await this.safeFetch(url, { timeout: isServerless ? 3500 : 4000, customHeaders, context: 'script', origin });
           }
           if (!scriptRes.ok) return;
           const code = scriptRes.text;
@@ -1656,8 +1724,12 @@ class UniversalApiCrawler {
           if (apexDomain) {
             const codeSubs = SubdomainScanner.extractFromCode(code, apexDomain);
             for (const cs of codeSubs) {
-              if (cs && !discoveredSubdomainsList.includes(cs)) {
-                discoveredSubdomainsList.push(cs);
+              const added = addDiscoveredSubdomain(cs);
+              if (added && added !== baseCanonical && added !== apexDomain) {
+                backendDomains.add(`https://${added}`);
+                if (/^(?:api|apis|api-|gateway|apigw|backend|graphql|gql|rest|rpc|grpc|ws|wss|auth|oauth|sso|svc|services|webhook|webhooks|mcp|ai|erp|crm|pay|billing)\b|-api\.|-prod\.|^prod-/i.test(added)) {
+                  codeReferencedBackendDomains.add(`https://${added}`);
+                }
               }
             }
           }
@@ -1738,7 +1810,7 @@ class UniversalApiCrawler {
                       if (Array.isArray(sourceMap.sourcesContent)) {
                         for (const rawSource of sourceMap.sourcesContent) {
                           if (typeof rawSource === 'string' && rawSource.length > 50) {
-                            this.extractEndpointsFromCode(rawSource, url, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: !isNormalOnly, verifiedApiRoutes, discoveredPages, endpointSubdomainMap });
+                            this.extractEndpointsFromCode(rawSource, url, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: !isNormalOnly, verifiedApiRoutes, discoveredPages, endpointSubdomainMap, codeReferencedBackendDomains, addDiscoveredSubdomain });
                           }
                         }
                       }
@@ -1770,10 +1842,9 @@ class UniversalApiCrawler {
           }
 
           // Extract endpoints from standard chunk code (Immediate Deep Mode extraction when active)
-          this.extractEndpointsFromCode(code, url, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: !isNormalOnly, verifiedApiRoutes, discoveredPages, endpointSubdomainMap });
-        }));
-
-      }
+          this.extractEndpointsFromCode(code, url, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: !isNormalOnly, verifiedApiRoutes, discoveredPages, endpointSubdomainMap, codeReferencedBackendDomains, addDiscoveredSubdomain });
+        }
+      );
 
       // Freeze Phase 1 Normal Crawl Snapshot
       normalChunksCount = visitedUrls.size;
@@ -1819,10 +1890,7 @@ class UniversalApiCrawler {
         if (Array.isArray(harvested)) {
           const hStatusMap = harvested.statusMap || {};
           for (const sub of harvested) {
-            const cSub = SubdomainScanner.canonicalize(sub);
-            if (cSub && !discoveredSubdomainsList.includes(cSub)) {
-              discoveredSubdomainsList.push(cSub);
-            }
+            const cSub = addDiscoveredSubdomain(sub);
             const isLive = hStatusMap[cSub] ? hStatusMap[cSub] === 'live' : (harvested.liveSubdomains ? harvested.liveSubdomains.includes(cSub) : true);
             if (isLive && cSub) {
               liveSubdomainsSet.add(cSub);
@@ -1838,39 +1906,110 @@ class UniversalApiCrawler {
         console.warn('Subdomain discovery skipped:', subErr?.message || String(subErr));
       }
 
-      // First-Party Application Portal Discovery (e.g. app.finstackk.com from finstackk.com)
+      // First-Party Application Portal & API Docs Discovery (e.g. app.finstackk.com, portal.*, dashboard.*, console.*)
       const origApex = this.getApexDomain(hostname);
-      const appPortalOrigins = Array.from(backendDomains).filter(d => {
-        try {
-          const u = new URL(d);
-          const uHost = u.hostname.toLowerCase();
-          const uApex = this.getApexDomain(uHost);
-          return uApex === origApex && uHost !== hostname && (uHost.startsWith('app.') || uHost.startsWith('portal.') || uHost.startsWith('dashboard.') || uHost.startsWith('console.') || uHost.startsWith('platform.'));
-        } catch { return false; }
-      });
-
-      if (!isNormalOnly && appPortalOrigins.length > 0) {
-        await Promise.allSettled(appPortalOrigins.slice(0, 2).map(async (portalOrigin) => {
+      const portalPriority = ['app.', 'portal.', 'dashboard.', 'console.', 'platform.', 'studio.', 'admin.', 'developer.', 'developers.', 'trust.'];
+      const appPortalOrigins = Array.from(backendDomains)
+        .filter(d => {
           try {
-            const portalRes = await this.safeFetch(portalOrigin, { timeout: 2500, customHeaders, origin });
-            if (portalRes && portalRes.ok && portalRes.text) {
+            const u = new URL(d);
+            const uHost = u.hostname.toLowerCase();
+            const uCan = SubdomainScanner.canonicalize(uHost);
+            if (historicalSubdomainsSet.has(uCan) && !liveSubdomainsSet.has(uCan)) return false;
+            const uApex = this.getApexDomain(uHost);
+            return uApex === origApex && uHost !== hostname && portalPriority.some(p => uHost.startsWith(p));
+          } catch { return false; }
+        })
+        .sort((a, b) => {
+          try {
+            const ha = new URL(a).hostname.toLowerCase();
+            const hb = new URL(b).hostname.toLowerCase();
+            const ia = portalPriority.findIndex(p => ha.startsWith(p));
+            const ib = portalPriority.findIndex(p => hb.startsWith(p));
+            return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+          } catch { return 0; }
+        });
+
+      if (appPortalOrigins.length > 0 && (Date.now() - startTime < maxCrawlTimeMs * 0.75)) {
+        const targetPortalQueue = isNormalOnly ? normalQueue : deepQueue;
+        await Promise.allSettled(appPortalOrigins.slice(0, 5).map(async (portalOrigin) => {
+          try {
+            const portalRes = await this.safeFetch(portalOrigin, { timeout: 6000, customHeaders, origin, context: 'document' });
+            if (portalRes && portalRes.ok && portalRes.text && !this.isFirewallBlocked(portalRes)) {
+              const portalBase = portalRes.finalUrl || portalOrigin;
+              const enqueuePortalScript = (rawSrc) => {
+                if (!rawSrc || this.isThirdPartyTracker(rawSrc)) return;
+                try {
+                  const pUrl = new URL(rawSrc, portalBase).href;
+                  if (!visitedUrls.has(pUrl) && !enqueuedChunkUrls.has(pUrl)) {
+                    enqueuedChunkUrls.add(pUrl);
+                    targetPortalQueue.push(pUrl);
+                  }
+                } catch { }
+              };
+
+              // 1. Standard <script src="..."> tags
               const portalScriptRegex = /<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
               let psm;
               while ((psm = portalScriptRegex.exec(portalRes.text)) !== null) {
-                const src = psm[1];
-                if (!this.isThirdPartyTracker(src)) {
-                  try {
-                    const pUrl = new URL(src, portalOrigin).href;
-                    if (!visitedUrls.has(pUrl) && !enqueuedChunkUrls.has(pUrl)) {
-                      enqueuedChunkUrls.add(pUrl);
-                      deepQueue.push(pUrl);
-                    }
-                  } catch { }
+                enqueuePortalScript(psm[1]);
+              }
+
+              // 2. Vite / ESM <link rel="modulepreload" | "preload" href="...js"> tags
+              const portalLinkRegex = /<link\b[^>]*?(?:href\s*=\s*["']([^"']+)["'][^>]*?rel\s*=\s*["'](?:modulepreload|preload)["']|rel\s*=\s*["'](?:modulepreload|preload)["'][^>]*?href\s*=\s*["']([^"']+)["'])[^>]*>/gi;
+              let plm;
+              while ((plm = portalLinkRegex.exec(portalRes.text)) !== null) {
+                const lHref = plm[1] || plm[2];
+                if (lHref && (lHref.endsWith('.js') || lHref.includes('.js?'))) {
+                  enqueuePortalScript(lHref);
                 }
               }
+
+              // 3. Next.js inline RSC / chunk manifest references
+              const portalInlineChunks = portalRes.text.match(/(?:https?:\/\/[a-zA-Z0-9.-]+)?\/_next\/static\/chunks\/[^"'\s\\]+\.js/g) || [];
+              for (const ic of portalInlineChunks) enqueuePortalScript(ic);
             }
           } catch { }
         }));
+
+        // In normal-only crawl mode, immediately traverse newly discovered app.* portal bundles
+        if (isNormalOnly && normalQueue.length > 0) {
+          await runSlidingChunkPool(
+            normalQueue,
+            chunkWorkerConcurrency,
+            () => visitedUrls.size < maxNormalChunks && (Date.now() - startTime < maxCrawlTimeMs * 0.72),
+            async (url) => {
+              if (visitedUrls.has(url)) return;
+              visitedUrls.add(url);
+              const scriptRes = await this.safeFetch(url, { timeout: chunkTimeout, customHeaders, context: 'script', origin });
+              if (!scriptRes.ok) return;
+              const code = scriptRes.text;
+              scriptContents.set(url, code);
+              for (const pattern of chunkPatterns) {
+                pattern.lastIndex = 0;
+                let cm;
+                while ((cm = pattern.exec(code)) !== null) {
+                  const rawChunk = cm[1] || cm[0];
+                  if (rawChunk && !rawChunk.includes('node_modules')) {
+                    try {
+                      const chunkOrigin = new URL(url).origin;
+                      const resolvedChunkUrl = new URL(rawChunk, chunkOrigin).href;
+                      if (!visitedUrls.has(resolvedChunkUrl) && !enqueuedChunkUrls.has(resolvedChunkUrl)) {
+                        enqueuedChunkUrls.add(resolvedChunkUrl);
+                        normalQueue.push(resolvedChunkUrl);
+                      }
+                    } catch { }
+                  }
+                }
+              }
+              this.extractEndpointsFromCode(code, url, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: false, verifiedApiRoutes, discoveredPages, endpointSubdomainMap, codeReferencedBackendDomains, addDiscoveredSubdomain });
+            }
+          );
+          normalChunksCount = visitedUrls.size;
+          for (const [ep, mSet] of allEndpoints.entries()) {
+            normalEndpoints.set(ep, new Set(mSet));
+          }
+        }
       }
 
       // -----------------------------------------------------------------------
@@ -1924,18 +2063,19 @@ class UniversalApiCrawler {
 
         // Exhaustively process all dynamic code-split chunks up to chunk limit or queue exhaustion
         const maxDeepChunks = maxChunks;
-        const deepChunkTimeout = isServerless ? 6000 : 8000;
-        while (deepQueue.length > 0 && visitedUrls.size < maxDeepChunks && (Date.now() - startTime < maxCrawlTimeMs * (isServerless ? 0.88 : 0.7))) {
-          const batch = deepQueue.splice(0, concurrency);
-
-          await Promise.all(batch.map(async (url) => {
+        const deepChunkTimeout = isServerless ? 4000 : 4500;
+        await runSlidingChunkPool(
+          deepQueue,
+          chunkWorkerConcurrency,
+          () => visitedUrls.size < maxDeepChunks && (Date.now() - startTime < maxCrawlTimeMs * (isServerless ? 0.88 : 0.7)),
+          async (url) => {
             if (visitedUrls.has(url)) return;
             visitedUrls.add(url);
 
             let scriptRes = await this.safeFetch(url, { timeout: deepChunkTimeout, customHeaders, context: 'script', origin });
             if (!scriptRes.ok && (scriptRes.status === 0 || scriptRes.status === 429 || scriptRes.status >= 500)) {
-              await new Promise(r => setTimeout(r, 150));
-              scriptRes = await this.safeFetch(url, { timeout: isServerless ? 6000 : 8000, customHeaders, context: 'script', origin });
+              await new Promise(r => setTimeout(r, 120));
+              scriptRes = await this.safeFetch(url, { timeout: isServerless ? 3500 : 4000, customHeaders, context: 'script', origin });
             }
             if (!scriptRes.ok) return;
             const code = scriptRes.text;
@@ -1944,20 +2084,42 @@ class UniversalApiCrawler {
             if (apexDomain) {
               const codeSubs = SubdomainScanner.extractFromCode(code, apexDomain);
               for (const cs of codeSubs) {
-                if (cs && !discoveredSubdomainsList.includes(cs)) {
-                  discoveredSubdomainsList.push(cs);
+                const added = addDiscoveredSubdomain(cs);
+                if (added && added !== baseCanonical && added !== apexDomain) {
+                  backendDomains.add(`https://${added}`);
+                  if (/^(?:api|apis|api-|gateway|apigw|backend|graphql|gql|rest|rpc|grpc|ws|wss|auth|oauth|sso|svc|services|webhook|webhooks|mcp|ai|erp|crm|pay|billing)\b|-api\.|-prod\.|^prod-/i.test(added)) {
+                    codeReferencedBackendDomains.add(`https://${added}`);
+                  }
                 }
               }
             }
 
-            // Nested deep chunks
+            // Discover standard & nested chunks inside portal/deep entry bundles (Vite, Next.js, Webpack, CRA, Nuxt, Angular)
+            const chunkOrigin = (function () { try { return new URL(url).origin; } catch { return origin; } })();
+            for (const pattern of chunkPatterns) {
+              pattern.lastIndex = 0;
+              let cm;
+              while ((cm = pattern.exec(code)) !== null) {
+                const rawChunk = cm[1] || cm[0];
+                if (rawChunk && !rawChunk.includes('node_modules')) {
+                  try {
+                    const resolvedChunkUrl = new URL(rawChunk, chunkOrigin).href;
+                    if (!visitedUrls.has(resolvedChunkUrl) && !enqueuedChunkUrls.has(resolvedChunkUrl)) {
+                      enqueuedChunkUrls.add(resolvedChunkUrl);
+                      deepQueue.push(resolvedChunkUrl);
+                    }
+                  } catch { }
+                }
+              }
+            }
+
+            // Nested deep chunks (bare Rollup/Vite chunk table entries without /assets/ prefix)
             deepTablePattern.lastIndex = 0;
             let dtm;
             while ((dtm = deepTablePattern.exec(code)) !== null) {
               const rawChunk = dtm[1];
               if (rawChunk && !rawChunk.includes('node_modules')) {
                 try {
-                  const chunkOrigin = (function () { try { return new URL(url).origin; } catch { return origin; } })();
                   let deepUrl = null;
                   if (url.includes('/assets/')) {
                     deepUrl = new URL('/assets/' + rawChunk.replace(/^\.\//, ''), chunkOrigin).href;
@@ -1980,12 +2142,12 @@ class UniversalApiCrawler {
                 codeReferencedBackendDomains.add(d);
               }
             }
-          }));
-        }
+          }
+        );
 
         // Extract deep role-gated and lazy-loaded endpoints across all discovered chunks
         for (const [chunkUrl, chunkCode] of scriptContents.entries()) {
-          this.extractEndpointsFromCode(chunkCode, chunkUrl, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: true, verifiedApiRoutes, discoveredPages, endpointSubdomainMap });
+          this.extractEndpointsFromCode(chunkCode, chunkUrl, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: true, verifiedApiRoutes, discoveredPages, endpointSubdomainMap, codeReferencedBackendDomains, addDiscoveredSubdomain });
         }
       }
 
@@ -2052,10 +2214,7 @@ class UniversalApiCrawler {
             if (Array.isArray(fullHarvest) && fullHarvest.length > 0) {
               const hStatusMap = fullHarvest.statusMap || {};
               for (const sub of fullHarvest) {
-                const cSub = SubdomainScanner.canonicalize(sub);
-                if (cSub && !discoveredSubdomainsList.includes(cSub)) {
-                  discoveredSubdomainsList.push(cSub);
-                }
+                const cSub = addDiscoveredSubdomain(sub);
                 const isLive = hStatusMap[cSub] ? hStatusMap[cSub] === 'live' : (fullHarvest.liveSubdomains ? fullHarvest.liveSubdomains.includes(cSub) : true);
                 if (isLive && cSub) {
                   liveSubdomainsSet.add(cSub);
@@ -2071,11 +2230,12 @@ class UniversalApiCrawler {
         } catch (_syncErr) { }
       }
 
-      // If external backend gateways were discovered, probe top external gateway for authentic backend headers
+      // If external backend gateways were discovered, probe live external gateways (excluding known dead/historical NXDOMAIN hosts)
       const originApex = this.getApexDomain(hostname);
       const candidateGateways = new Set(codeReferencedBackendDomains);
       if (isApexCrawl) {
-        for (const sub of discoveredSubdomainsList) {
+        const probePool = liveSubdomainsSet.size > 0 ? Array.from(liveSubdomainsSet) : discoveredSubdomainsList;
+        for (const sub of probePool) {
           if (sub && sub !== hostname && sub !== SubdomainScanner.canonicalize(hostname)) {
             candidateGateways.add(`https://${sub}`);
           }
@@ -2093,6 +2253,8 @@ class UniversalApiCrawler {
         try {
           const gwHost = new URL(d).hostname;
           if (gwHost === hostname) return false;
+          const gwCan = SubdomainScanner.canonicalize(gwHost);
+          if (historicalSubdomainsSet.has(gwCan) && !liveSubdomainsSet.has(gwCan) && !codeReferencedBackendDomains.has(d)) return false;
           const prefix = gwHost.split('.')[0].toLowerCase();
           if (infraPrefixes.includes(prefix)) return false;
           const gwApex = this.getApexDomain(gwHost);
@@ -2113,16 +2275,17 @@ class UniversalApiCrawler {
 
       // Sort external gateways prioritizing genuine API backends and PaaS endpoints over generic subdomains
       const nonBackendSubdomainPrefixRegex = /^(?:help|support|docs|blog|community|forum|forums|shop|store|status|careers|news|press|events|university|academy|learn|wiki|marketing|mail|webmail|ftp|autoconfig|autodiscover|www)\./i;
+      const maxGatewaysToProbe = isServerless ? 16 : 24;
       const prioritizedGateways = extGateways.sort((a, b) => {
         const score = (url) => {
           const l = url.toLowerCase();
           let s = 1;
           if (l.includes('.supabase.co') || l.includes('.onrender.com') || l.includes('.railway.app') || l.includes('.azurewebsites.net')) s += 30;
-          if (l.includes('//api.') || l.includes('//api-') || l.includes('-api.') || l.includes('-prod.') || l.includes('prod-') || l.includes('//mobileapi.') || l.includes('//backend.') || l.includes('//gateway.') || l.includes('//svc.') || l.includes('//services.')) s += 25;
-          if (l.includes('//erp.') || l.includes('//crm.')) s += 20;
-          if (codeReferencedBackendDomains.has(url) || codeReferencedBackendDomains.has(url.replace(/\/$/, ''))) s += 15;
-          if (l.includes('//auth.') || l.includes('//identity.') || l.includes('//login.') || l.includes('//sso.') || l.includes('//oauth.')) s += 12;
-          if (l.includes('//mobile.') || l.includes('//eygmobile.') || l.includes('//app.') || l.includes('//portal.') || l.includes('//booking.') || l.includes('//fly') || l.includes('//crs.')) s += 8;
+          if (l.includes('//api.') || l.includes('//apis.') || l.includes('//api-') || l.includes('-api.') || l.includes('-prod.') || l.includes('prod-') || l.includes('//mobileapi.') || l.includes('//backend.') || l.includes('//gateway.') || l.includes('//apigw.') || l.includes('//graphql.') || l.includes('//rest.') || l.includes('//rpc.') || l.includes('//svc.') || l.includes('//services.')) s += 25;
+          if (l.includes('//erp.') || l.includes('//crm.') || l.includes('//webhook') || l.includes('//mcp.') || l.includes('//ws.') || l.includes('//wss.')) s += 20;
+          if (codeReferencedBackendDomains.has(url) || codeReferencedBackendDomains.has(url.replace(/\/$/, ''))) s += 18;
+          if (l.includes('//auth.') || l.includes('//identity.') || l.includes('//login.') || l.includes('//sso.') || l.includes('//oauth')) s += 14;
+          if (l.includes('//mobile.') || l.includes('//eygmobile.') || l.includes('//app.') || l.includes('//portal.') || l.includes('//booking.') || l.includes('//fly') || l.includes('//crs.') || l.includes('//pay.') || l.includes('//billing.')) s += 8;
           try {
             const h = new URL(url).hostname.toLowerCase();
             if (originApex && (h === originApex || h === `www.${originApex}`)) s -= 15;
@@ -2133,7 +2296,7 @@ class UniversalApiCrawler {
         const diff = score(b) - score(a);
         if (diff !== 0) return diff;
         return a.localeCompare(b);
-      }).slice(0, 10);
+      }).slice(0, maxGatewaysToProbe);
 
       // Identify Primary Dedicated API Gateway (e.g. api.*, backend.*, or PaaS endpoints)
       // Strictly avoid promoting support/docs/blog/community portals or the bare apex marketing site
@@ -2161,8 +2324,11 @@ class UniversalApiCrawler {
         try {
           const gwHost = new URL(primaryApiGateway).hostname;
           const dnsMod = require('dns');
+          const gwTransport = await SubdomainScanner.detectDnsTransport().catch(() => 'udp');
+          const gwUseDoH = gwTransport === 'doh-cf' || gwTransport === 'doh-google';
+          const gwDohProvider = gwTransport === 'doh-google' ? 'google' : 'cloudflare';
           const gwResolver = new dnsMod.promises.Resolver();
-          if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+          if (!gwUseDoH && !process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
             try {
               const sysServers = (dnsMod.getServers() || []).filter(s => s !== '127.0.0.1' && s !== '::1');
               gwResolver.setServers(Array.from(new Set([...sysServers, '8.8.8.8', '1.1.1.1', '1.0.0.1', '8.8.4.4'])));
@@ -2173,19 +2339,25 @@ class UniversalApiCrawler {
           const [dnsLookup, gwCnames] = await Promise.all([
             Promise.race([
               dnsMod.promises.lookup(gwHost).catch(() => null),
-              new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+              new Promise((resolve) => setTimeout(() => resolve(null), 1200))
             ]),
             Promise.race([
-              gwResolver.resolveCname(gwHost).catch(() => []),
+              gwUseDoH
+                ? SubdomainScanner.queryDoH(gwHost, 'CNAME', 1100, gwDohProvider)
+                    .then((r) => (r.answers || []).filter(a => a && a.type === 5 && a.data).map(a => String(a.data).replace(/\.$/, '')))
+                    .catch(() => [])
+                : gwResolver.resolveCname(gwHost).catch(() => []),
               new Promise((resolve) => setTimeout(() => resolve([]), 1200))
             ])
           ]);
           if (dnsLookup && dnsLookup.address) {
             primaryApiIp = dnsLookup.address;
-            primaryApiPtrs = await Promise.race([
-              gwResolver.reverse(primaryApiIp).catch(() => []),
-              new Promise((resolve) => setTimeout(() => resolve([]), 900))
-            ]);
+            if (!gwUseDoH) {
+              primaryApiPtrs = await Promise.race([
+                gwResolver.reverse(primaryApiIp).catch(() => []),
+                new Promise((resolve) => setTimeout(() => resolve([]), 600))
+              ]);
+            }
           }
           if (Array.isArray(gwCnames) && gwCnames.length > 0) {
             primaryApiCnames = gwCnames;
@@ -2235,7 +2407,7 @@ class UniversalApiCrawler {
               }
 
               // Speculatively probe OpenAPI / Swagger on this detected API Gateway in parallel
-              const specPaths = ['/openapi.json', '/swagger.json', '/v2/api-docs', '/api-docs', '/v1', '/v2'];
+              const specPaths = ['/openapi.json', '/swagger.json', '/v3/api-docs', '/v2/api-docs', '/api-docs', '/docs/openapi.json', '/v1', '/v2'];
               await Promise.allSettled(specPaths.map(async (sp) => {
                 try {
                   const spRes = await this.safeFetch(new URL(sp, extGateway).href, { timeout: 2000, isApi: true });
@@ -2474,10 +2646,7 @@ class UniversalApiCrawler {
             if (Array.isArray(preStage6Harvest) && preStage6Harvest.length > 0) {
               const hStatusMap = preStage6Harvest.statusMap || {};
               for (const sub of preStage6Harvest) {
-                const cSub = SubdomainScanner.canonicalize(sub);
-                if (cSub && !discoveredSubdomainsList.includes(cSub)) {
-                  discoveredSubdomainsList.push(cSub);
-                }
+                const cSub = addDiscoveredSubdomain(sub);
                 const isLive = hStatusMap[cSub] ? hStatusMap[cSub] === 'live' : (preStage6Harvest.liveSubdomains ? preStage6Harvest.liveSubdomains.includes(cSub) : true);
                 if (isLive && cSub) {
                   liveSubdomainsSet.add(cSub);
@@ -2507,16 +2676,17 @@ class UniversalApiCrawler {
         }
       }
 
-      // Enterprise federated perimeter detection: If a domain has verified subdomains,
+      // Enterprise federated perimeter detection: If a domain has verified LIVE subdomains,
       // synthesize the authentic distributed service mesh and ensure all AI, API, Auth, and Cloud gateways are mapped
-      const isMultiSubdomainArchitecture = discoveredSubdomainsList.length >= 3 && (genuineScrapedApis.length < 50 || genuineScrapedEndpoints.length < discoveredSubdomainsList.length * 0.5);
-      if ((isMultiSubdomainArchitecture || isWafChallenge || genuineScrapedApis.length === 0 || visitedUrls.size <= 3) && discoveredSubdomainsList.length > 1) {
-        for (const sub of discoveredSubdomainsList) {
+      const livePerimeterPool = liveSubdomainsSet.size > 0 ? Array.from(liveSubdomainsSet) : discoveredSubdomainsList;
+      const isMultiSubdomainArchitecture = livePerimeterPool.length >= 3 && (genuineScrapedApis.length < 50 || genuineScrapedEndpoints.length < livePerimeterPool.length * 0.5);
+      if ((isMultiSubdomainArchitecture || isWafChallenge || genuineScrapedApis.length === 0 || visitedUrls.size <= 3) && livePerimeterPool.length > 1) {
+        for (const sub of livePerimeterPool) {
           const s = sub.toLowerCase();
           if (s === hostname.toLowerCase() || s === `www.${hostname.toLowerCase()}` || s === apexDomain.toLowerCase() || s === `www.${apexDomain.toLowerCase()}`) continue;
           const prefix = s.split('.')[0];
           const infraPrefixes = ['autoconfig', 'autodiscover', 'ftp', 'mail', 'webmail', 'cpanel', 'whm', 'ns', 'dns', 'mx', 'smtp', 'pop', 'imap', 'sip', 'lyncdiscover', 'kp'];
-          if (infraPrefixes.includes(prefix) || /^\d+[-_.]/.test(prefix) || prefix.length < 2 || prefix.includes('spfm') || prefix.includes('domainkey') || /^[a-f0-9]{8,}/i.test(prefix) || s.includes('._')) continue;
+          if (infraPrefixes.includes(prefix) || /^\d+[-_.]/.test(prefix) || prefix.length < 2 || prefix.includes('spfm') || prefix.includes('domainkey') || (/^[a-f0-9]{12,}$/i.test(prefix) && /\d/.test(prefix)) || s.includes('._')) continue;
 
           // Purely numeric, hash, or customer tenant identifiers are not API services
           if (/^\d+$/.test(prefix) || /^\d+[a-z]+$/i.test(prefix)) continue;
@@ -2534,15 +2704,16 @@ class UniversalApiCrawler {
             prefix === 'bot' || prefix.startsWith('bot-') || prefix.endsWith('-bot') ||
             prefix === 'chat' || prefix.startsWith('chat-') || prefix.endsWith('-chat') ||
             prefix === 'gpt' || prefix.startsWith('gpt-') || prefix.endsWith('-gpt') ||
-            prefix === 'assistant' || prefix.startsWith('assistant-') || prefix.endsWith('-assistant');
+            prefix === 'assistant' || prefix.startsWith('assistant-') || prefix.endsWith('-assistant') ||
+            prefix === 'mcp' || prefix.startsWith('mcp-') || prefix.endsWith('-mcp');
           const isServicePrefix = isAiPrefix || [
-            'api', 'auth', 'account', 'accounts', 'login', 'sso', 'identity', 'mobile',
-            'service', 'services', 'booking', 'book', 'pay', 'payment', 'billing', 'fly',
+            'api', 'apis', 'auth', 'oauth', 'oauth2', 'account', 'accounts', 'login', 'sso', 'identity', 'mobile', 'mobileapi',
+            'service', 'services', 'svc', 'booking', 'book', 'pay', 'payment', 'payments', 'billing', 'fly',
             'cargo', 'loyalty', 'rewards', 'miles', 'skywards', 'cloud', 'business',
-            'developer', 'dev', 'gateway', 'data', 'status', 'support', 'help', 'media',
+            'developer', 'developers', 'dev', 'gateway', 'apigw', 'backend', 'data', 'status', 'support', 'help', 'media',
             'video', 'stream', 'portal', 'admin', 'connect', 'courses', 'learn', 'teach',
-            'training', 'search', 'graphql', 'rest', 'ws', 'events', 'webhooks', 'analytics',
-            'cdn', 'static', 'assets', 'investors', 'careers', 'blog'
+            'training', 'search', 'graphql', 'gql', 'rest', 'rpc', 'grpc', 'ws', 'wss', 'events', 'webhook', 'webhooks', 'analytics',
+            'cdn', 'static', 'assets', 'investors', 'careers', 'blog', 'erp', 'crm'
           ].some(kw => prefix === kw || prefix.startsWith(kw + '-') || prefix.endsWith('-' + kw));
 
           // When multi-subdomain service mesh is detected, register all authentic verified subdomains with their methods
@@ -2748,9 +2919,9 @@ class UniversalApiCrawler {
       }
       normalApiOperationsCount = Math.min(normalApiOperationsCount || normalEndpoints.size, totalApiOperationsCount);
 
-      const normalCount = normalApiOperationsCount;
-      const deepCount = totalApiOperationsCount;
-      const lazyCount = Math.max(0, deepCount - normalCount);
+      let normalCount = normalApiOperationsCount;
+      let deepCount = totalApiOperationsCount;
+      let lazyCount = Math.max(0, deepCount - normalCount);
 
       const techStack = this.detectTechStack({
         targetUrl,
@@ -2782,7 +2953,7 @@ class UniversalApiCrawler {
       try {
         if (pLegalDocuments) {
           const elapsed = Date.now() - startTime;
-          const waitBudget = isServerless ? Math.min(18000, Math.max(5000, maxCrawlTimeMs - elapsed)) : Math.min(25000, Math.max(6000, maxCrawlTimeMs - elapsed));
+          const waitBudget = isServerless ? Math.min(10000, Math.max(4000, maxCrawlTimeMs - elapsed)) : Math.min(12000, Math.max(4000, maxCrawlTimeMs - elapsed));
           legalDocuments = await Promise.race([
             pLegalDocuments,
             new Promise((resolve) => setTimeout(() => resolve(null), waitBudget))
@@ -2795,36 +2966,41 @@ class UniversalApiCrawler {
         }
 
         // Single-Scan Parity Guarantee: If either policy was not resolved from live URLs,
-        // run a targeted supplemental pass utilizing all discovered pages, subdomains, and script state
+        // run a targeted supplemental pass ONLY when newly discovered subdomains, scripts, or legal routes exist
         const needsSupplementalPrivacy = !legalDocuments.privacyPolicy || legalDocuments.privacyPolicy.source === 'statutory_compliance_engine';
         const needsSupplementalTerms = !legalDocuments.termsOfService || legalDocuments.termsOfService.source === 'statutory_compliance_engine';
         if (needsSupplementalPrivacy || needsSupplementalTerms) {
           try {
-            const elapsed = Date.now() - startTime;
-            const suppWait = isServerless ? Math.min(10000, Math.max(3000, maxCrawlTimeMs - elapsed)) : Math.min(15000, Math.max(4000, maxCrawlTimeMs - elapsed));
             const legalKeywordRegex = /^(?:legal|privacy|terms|policies|policy|support|help|about|corporate|account|auth|developer|docs|security|static|assets|files|media|cdn|trust|portal)\./i;
-            const filteredSubs = (discoveredSubdomainsList || []).filter(s => legalKeywordRegex.test(s)).slice(0, 20);
-            const supplemental = await Promise.race([
-              this.discoverLegalDocuments({
-                html,
-                origin: safeLegalOrigin,
-                targetUrl: safeLegalTarget,
-                projectName,
-                customHeaders,
-                discoveredPages,
-                discoveredSubdomains: filteredSubs,
-                discoveredScriptUrls,
-                scriptContents,
-                allowStatutoryFallback: true
-              }),
-              new Promise((resolve) => setTimeout(() => resolve(null), suppWait))
-            ]);
-            if (supplemental) {
-              if (needsSupplementalPrivacy && supplemental.privacyPolicy) {
-                legalDocuments.privacyPolicy = supplemental.privacyPolicy;
-              }
-              if (needsSupplementalTerms && supplemental.termsOfService) {
-                legalDocuments.termsOfService = supplemental.termsOfService;
+            const filteredSubs = (discoveredSubdomainsList || []).filter(s => legalKeywordRegex.test(s)).slice(0, 12);
+            const hasNewLegalPages = Array.from(discoveredPages || []).some(p => /(?:privacy|terms|legal|policy|policies|tos|eula|agreement|gdpr|dpdp)/i.test(String(p)));
+            const hasNewSignal = filteredSubs.length > 0 || (scriptContents && scriptContents.length > 0) || hasNewLegalPages;
+
+            if (hasNewSignal) {
+              const elapsed = Date.now() - startTime;
+              const suppWait = isServerless ? Math.min(6500, Math.max(2500, maxCrawlTimeMs - elapsed)) : Math.min(8500, Math.max(3000, maxCrawlTimeMs - elapsed));
+              const supplemental = await Promise.race([
+                this.discoverLegalDocuments({
+                  html,
+                  origin: safeLegalOrigin,
+                  targetUrl: safeLegalTarget,
+                  projectName,
+                  customHeaders,
+                  discoveredPages,
+                  discoveredSubdomains: filteredSubs,
+                  discoveredScriptUrls,
+                  scriptContents,
+                  allowStatutoryFallback: true
+                }),
+                new Promise((resolve) => setTimeout(() => resolve(null), suppWait))
+              ]);
+              if (supplemental) {
+                if (needsSupplementalPrivacy && supplemental.privacyPolicy) {
+                  legalDocuments.privacyPolicy = supplemental.privacyPolicy;
+                }
+                if (needsSupplementalTerms && supplemental.termsOfService) {
+                  legalDocuments.termsOfService = supplemental.termsOfService;
+                }
               }
             }
           } catch { }
@@ -2994,6 +3170,9 @@ class UniversalApiCrawler {
             finalOpsCount += mSet.size > 0 ? mSet.size : 1;
           }
           totalApiOperationsCount = finalOpsCount;
+          deepCount = finalOpsCount;
+          normalCount = Math.min(normalCount, deepCount);
+          lazyCount = Math.max(0, deepCount - normalCount);
         }
       }
 
@@ -3015,7 +3194,7 @@ class UniversalApiCrawler {
         },
         telemetry: {
           targetUrl,
-          crawlDurationMs,
+          crawlDurationMs: Date.now() - startTime,
           chunksCrawledCount: visitedUrls.size,
           normalChunksCount: normalChunksCount || 1,
           deepChunksCount: visitedUrls.size,
@@ -3057,7 +3236,10 @@ class UniversalApiCrawler {
           legalDocuments,
           discoveryStrategy,
           crawlStatus: 'success',
-          notice: 'Web architecture & API surface discovered. Server-side database tables are private to the backend server and unexposed over HTTP.'
+          wasGeoOrVpnBlocked,
+          notice: wasGeoOrVpnBlocked && visitedUrls.size === 0
+            ? 'Target origin returned Geo/VPN Access Restricted from this network. Live perimeter subdomains were discovered; to uncover full authenticated/geo-gated routes, scan from an allowed region or import a browser .har capture.'
+            : 'Web architecture & API surface discovered. Server-side database tables are private to the backend server and unexposed over HTTP.'
         }
       };
     } catch (unexpectedErr) {
@@ -3072,22 +3254,81 @@ class UniversalApiCrawler {
   static extractEndpointsFromCode(code, scriptUrl, origin, allEndpoints, backendDomains, distinctEntities, crawlerOptions = {}) {
     if (!code || typeof code !== 'string') return;
 
+    const origHost = (() => {
+      try { return SubdomainScanner.canonicalize(new URL(origin).hostname); } catch { return ''; }
+    })();
+    const origApex = this.getApexDomain(origHost);
+    const registerExtractedRoute = (rawPath, method, isVerifiedApi = true) => {
+      if (!rawPath || typeof rawPath !== 'string') return;
+      let explicitSub = null;
+      let explicitOrigin = null;
+      if (/^https?:\/\//i.test(rawPath)) {
+        try {
+          const u = new URL(rawPath);
+          if (!this.isBackendCandidateDomain(u.origin, origin)) return;
+          explicitOrigin = u.origin;
+          const uHostCan = SubdomainScanner.canonicalize(u.hostname);
+          const uApex = this.getApexDomain(u.hostname);
+          if (uHostCan) {
+            backendDomains.add(u.origin);
+            if (crawlerOptions?.codeReferencedBackendDomains) crawlerOptions.codeReferencedBackendDomains.add(u.origin);
+            if (uApex && origApex && uApex === origApex && crawlerOptions?.addDiscoveredSubdomain) {
+              crawlerOptions.addDiscoveredSubdomain(uHostCan);
+            }
+            if (uHostCan !== origHost) {
+              explicitSub = uHostCan;
+            }
+          }
+        } catch {
+          return;
+        }
+      }
+
+      const normalized = this.normalizeApiPath(rawPath);
+      if (!normalized) return;
+
+      const targetKey = explicitSub && allEndpoints.has(normalized) && crawlerOptions?.endpointSubdomainMap?.get(normalized) !== explicitSub
+        ? `//${explicitSub}${normalized}`
+        : normalized;
+
+      if (!allEndpoints.has(targetKey)) allEndpoints.set(targetKey, new Set());
+      allEndpoints.get(targetKey).add(method);
+      if (explicitSub && crawlerOptions?.endpointSubdomainMap && !crawlerOptions.endpointSubdomainMap.has(targetKey)) {
+        crawlerOptions.endpointSubdomainMap.set(targetKey, explicitSub);
+      }
+      if (isVerifiedApi && crawlerOptions?.verifiedApiRoutes) {
+        crawlerOptions.verifiedApiRoutes.add(targetKey);
+      }
+      this.extractEntitiesFromPath(normalized, distinctEntities);
+    };
+
+    // Pattern 0: Discover configured API Base URLs & env vars (baseURL, API_URL, VITE_API_URL, NEXT_PUBLIC_API_URL, etc.)
+    const baseUrlConfigRegex = /(?:baseURL|baseUrl|apiBaseUrl|apiUrl|API_BASE_URL|API_URL|BACKEND_URL|GATEWAY_URL|GRAPHQL_URL|WS_URL|SOCKET_URL)\s*[:=]\s*["'`](https?:\/\/[a-zA-Z0-9_\-\.]+(?:\.[a-zA-Z]{2,})(?::\d+)?(?:\/[a-zA-Z0-9_\-\/]*)?)["'`]/gi;
+    let bum;
+    while ((bum = baseUrlConfigRegex.exec(code)) !== null) {
+      try {
+        const u = new URL(bum[1]);
+        if (this.isBackendCandidateDomain(u.origin, origin)) {
+          backendDomains.add(u.origin);
+          if (crawlerOptions?.codeReferencedBackendDomains) crawlerOptions.codeReferencedBackendDomains.add(u.origin);
+          const uHostCan = SubdomainScanner.canonicalize(u.hostname);
+          const uApex = this.getApexDomain(u.hostname);
+          if (uHostCan && uApex && origApex && uApex === origApex && crawlerOptions?.addDiscoveredSubdomain) {
+            crawlerOptions.addDiscoveredSubdomain(uHostCan);
+          }
+        }
+      } catch { }
+    }
+
     // Pattern 1a: Standard fetch(url, { method: '...' })
     const fetchRegex = /\bfetch\s*\(\s*([`'"][^`'"]+[`'"])(?:\s*,\s*\{([^}]*)\})?/gi;
     let fm;
     while ((fm = fetchRegex.exec(code)) !== null) {
-      let rawPath = fm[1].slice(1, -1);
+      const rawPath = fm[1].slice(1, -1);
       const options = fm[2] || '';
       const methodMatch = options.match(/method\s*:\s*["'](GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)["']/i);
       const method = methodMatch ? methodMatch[1].toUpperCase() : this.inferMethodFromKeyword(rawPath);
-
-      const normalized = this.normalizeApiPath(rawPath);
-      if (normalized) {
-        if (!allEndpoints.has(normalized)) allEndpoints.set(normalized, new Set());
-        allEndpoints.get(normalized).add(method);
-        if (crawlerOptions && crawlerOptions.verifiedApiRoutes) crawlerOptions.verifiedApiRoutes.add(normalized);
-        this.extractEntitiesFromPath(normalized, distinctEntities);
-      }
+      registerExtractedRoute(rawPath, method, true);
     }
 
     // Pattern 1b: HTTP Client calls with explicit method: axios.get, client.post, apiClient.put, $.get, etc.
@@ -3095,36 +3336,24 @@ class UniversalApiCrawler {
     let cm;
     while ((cm = clientCallRegex.exec(code)) !== null) {
       const method = cm[1].toUpperCase();
-      let rawPath = cm[2].slice(1, -1);
-      const normalized = this.normalizeApiPath(rawPath);
-      if (normalized) {
-        if (!allEndpoints.has(normalized)) allEndpoints.set(normalized, new Set());
-        allEndpoints.get(normalized).add(method);
-        if (crawlerOptions && crawlerOptions.verifiedApiRoutes) crawlerOptions.verifiedApiRoutes.add(normalized);
-        this.extractEntitiesFromPath(normalized, distinctEntities);
-      }
+      const rawPath = cm[2].slice(1, -1);
+      registerExtractedRoute(rawPath, method, true);
     }
 
     // Pattern 1c: Functional & Hook Callers across Vue/Nuxt, Svelte, Dart/Flutter, and custom app fetch wrappers (apiFetch, authFetch, etc.)
     const hookCallRegex = /(?:apiFetch|authFetch|fetchWithAuth|customFetch|apiCall|apiRequest|apiPost|apiGet|apiPut|apiDelete|httpGet|httpPost|sendRequest|request|fetcher|useFetch|useAsyncData|\$fetch|wretch|Uri\.parse)\s*\(\s*([`'"][^`'"]+[`'"])(?:\s*,\s*\{([^}]*)\})?/gi;
     let hm;
     while ((hm = hookCallRegex.exec(code)) !== null) {
-      let rawPath = hm[1].slice(1, -1);
+      const rawPath = hm[1].slice(1, -1);
       const options = hm[2] || '';
       const methodMatch = options.match(/method\s*:\s*["'](GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)["']/i);
       const method = methodMatch ? methodMatch[1].toUpperCase() : this.inferMethodFromKeyword(rawPath);
-      const normalized = this.normalizeApiPath(rawPath);
-      if (normalized) {
-        if (!allEndpoints.has(normalized)) allEndpoints.set(normalized, new Set());
-        allEndpoints.get(normalized).add(method);
-        if (crawlerOptions && crawlerOptions.verifiedApiRoutes) crawlerOptions.verifiedApiRoutes.add(normalized);
-        this.extractEntitiesFromPath(normalized, distinctEntities);
-      }
+      registerExtractedRoute(rawPath, method, true);
     }
 
     // Pattern 2: API routes matching standard REST / RPC prefixes
-    // Matches /api/..., /v1/..., /v2/..., /v3/..., /graphql, /rest/...
-    const restRegex = /["'`]((\/(?:api|v[1-9]|rest|graphql|oauth|auth)\/[a-zA-Z0-9_\-\/\{\}\$]+))["'`]/g;
+    // Matches /api/..., /api-2.0/..., /v1/..v5/..., /graphql, /rest/..., /rpc/..., /trpc/..., /oauth2/...
+    const restRegex = /["'`]((\/(?:api|api-\d+(?:\.\d+)?|_api|v[1-9]|rest|graphql|rpc|trpc|oauth|oauth2|auth|sso|webhooks)\/[a-zA-Z0-9_\-\/\{\}\$]+))["'`]/g;
     let rm;
     while ((rm = restRegex.exec(code)) !== null) {
       const normalized = this.normalizeApiPath(rm[1]);
@@ -3152,25 +3381,26 @@ class UniversalApiCrawler {
       }
     }
 
-    // Pattern 4: Absolute backend URLs (e.g. https://api.mycompany.com/v1/auth)
-    const absApiRegex = /["'`](https?:\/\/[a-zA-Z0-9_\-\.]+(\/[a-zA-Z0-9_\-\/\{\}]+))["'`]/g;
+    // Pattern 4: Absolute backend & API subdomain URLs (e.g. https://api.mycompany.com/v1/auth OR https://api.mycompany.com/users)
+    const absApiRegex = /["'`](https?:\/\/[a-zA-Z0-9_\-\.]+(\/[a-zA-Z0-9_\-\/\{\}\$]*))["'`]/g;
     let absMatch;
     while ((absMatch = absApiRegex.exec(code)) !== null) {
       const fullUrl = absMatch[0].slice(1, -1);
       try {
         const u = new URL(fullUrl);
-        // Only accept absolute URLs if they target a backend candidate domain AND have an API route prefix
+        if (!this.isBackendCandidateDomain(u.origin, origin)) continue;
         const p = u.pathname;
-        const isApiRoute = p.startsWith('/api/') || p.startsWith('/v1/') || p.startsWith('/v2/') || p.startsWith('/v3/') || p.startsWith('/graphql') || p.startsWith('/rest/') || p.startsWith('/auth/');
-        if (isApiRoute && this.isBackendCandidateDomain(u.origin, origin)) {
-          backendDomains.add(u.origin);
-          const normalized = this.normalizeApiPath(u.pathname);
-          if (normalized) {
-            if (!allEndpoints.has(normalized)) {
-              allEndpoints.set(normalized, new Set([this.inferMethodFromKeyword(normalized)]));
-            }
-            if (crawlerOptions && crawlerOptions.verifiedApiRoutes) crawlerOptions.verifiedApiRoutes.add(normalized);
-          }
+        const hostLower = u.hostname.toLowerCase();
+        const isDedicatedApiSubdomain = /^(?:api|apis|api-|gateway|apigw|backend|graphql|gql|rest|rpc|grpc|ws|wss|auth|oauth|oauth2|sso|svc|services|webhook|webhooks|mcp|ai|erp|crm|pay|billing)\b|-api\.|-prod\.|^prod-/i.test(hostLower);
+        const isApiRoute = p.startsWith('/api/') || p.startsWith('/api-') || p.startsWith('/_api/') ||
+          /^\/v[1-9]\//.test(p) || p.startsWith('/graphql') || p.startsWith('/rest/') ||
+          p.startsWith('/rpc/') || p.startsWith('/trpc/') || p.startsWith('/auth/') ||
+          p.startsWith('/oauth') || p.startsWith('/webhooks/') || p.startsWith('/wp-json/') ||
+          (isDedicatedApiSubdomain && p.length > 1 && !/\.(?:png|jpg|jpeg|gif|svg|ico|css|js|webp|woff2?|ttf|eot|pdf|zip|html?)$/i.test(p));
+
+        if (isApiRoute) {
+          const method = this.inferMethodFromKeyword(p);
+          registerExtractedRoute(fullUrl, method, true);
         }
       } catch { }
     }
@@ -6085,15 +6315,7 @@ class UniversalApiCrawler {
    * Helper: Extract registered apex/root domain (e.g. 'futrsec.in' from 'kp.futrsec.in' or 'api.futrsec.in')
    */
   static getApexDomain(hostname) {
-    if (!hostname || typeof hostname !== 'string') return '';
-    const clean = hostname.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
-    const parts = clean.split('.');
-    if (parts.length <= 2) return clean;
-    const secondTld = parts[parts.length - 2];
-    if (['co', 'com', 'org', 'net', 'edu', 'gov', 'ac', 'res'].includes(secondTld) && parts.length > 2) {
-      return parts.slice(-3).join('.');
-    }
-    return parts.slice(-2).join('.');
+    return SubdomainScanner.getApexDomain(hostname);
   }
 
   /**
@@ -6503,10 +6725,16 @@ class UniversalApiCrawler {
       .replace(/- \[[ x]\] (?:Switch Label label|checkbox label label)/gi, '')
       .replace(/\b(?:Apply\s+Cancel|Confirm\s+My\s+Choices|Reject\s+All\s+Allow\s+All)\b/gi, '');
 
-    // 2. Strip HTML cookie consent wrappers
+    // 2. Strip HTML cookie consent wrappers (bounded so outer layout containers with cookie-* classes are never damaged)
     cleaned = cleaned
-      .replace(/<div\b[^>]*(?:onetrust|cookie-banner|cookie-consent|cookie-law|trustarc|cky-consent)[^>]*>[\s\S]*?<\/div>/gi, '')
-      .replace(/<section\b[^>]*(?:onetrust|cookie-banner|cookie-consent)[^>]*>[\s\S]*?<\/section>/gi, '');
+      .replace(/<div\b[^>]*(?:id|class)\s*=\s*["'][^"']*(?:onetrust|cookie-banner|cookie-consent|cookie-law|trustarc|cky-consent)[^"']*["'][^>]*>([\s\S]{0,4000}?)<\/div>/gi, (full, inner) => {
+        if (/<(?:main|article|h1)\b/i.test(inner)) return full;
+        return '';
+      })
+      .replace(/<section\b[^>]*(?:id|class)\s*=\s*["'][^"']*(?:onetrust|cookie-banner|cookie-consent)[^"']*["'][^>]*>([\s\S]{0,4000}?)<\/section>/gi, (full, inner) => {
+        if (/<(?:main|article|h1)\b/i.test(inner)) return full;
+        return '';
+      });
 
     return cleaned.trim();
   }
@@ -6624,7 +6852,7 @@ class UniversalApiCrawler {
     if (isMarkdownContent) {
       const titleHeader = html.match(/^Title:\s*([^\r\n]+)/m);
       if (titleHeader && titleHeader[1]) {
-        title = titleHeader[1].replace(/\s*[|\-–—]\s*(?:Home|Legal|Official|Website|Page).*$/i, '').trim();
+        title = titleHeader[1].replace(/\s*[|\-–—]\s*(?:Home|Official|Website|Page).*$/i, '').trim();
       }
 
       const urlHeader = html.match(/^(?:Final URL|URL Source):\s*([^\r\n]+)/m);
@@ -6638,6 +6866,17 @@ class UniversalApiCrawler {
         body = body.slice(mdContentIdx + 'Markdown Content:'.length).trim();
       }
 
+      // Normalize Setext markdown headings (e.g. Jina Reader "Privacy Policy\n==============" & "Section\n------")
+      // BEFORE slicing at the primary heading so nav menus above Setext headings are cleanly stripped
+      body = body
+        .replace(/^([^\r\n#*`>|][^\r\n]{1,140})\r?\n={3,}[ \t]*$/gm, '# $1')
+        .replace(/^([^\r\n#*`>|][^\r\n]{1,140})\r?\n-{3,}[ \t]*$/gm, '## $1');
+
+      // Remove linked/standalone decorative markdown images (e.g. Jina Reader logos & banner icons)
+      body = body
+        .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '');
+
       const isAmazonDoc = Boolean(
         (canonicalUrl && canonicalUrl.includes('amazon.')) ||
         (pageUrl && pageUrl.includes('amazon.')) ||
@@ -6645,10 +6884,10 @@ class UniversalApiCrawler {
         (body.includes('Amazon.com') && body.includes('Privacy Notice') && body.includes('What Personal Information'))
       );
 
-      const headingMatch = body.match(/(?:^|\n)(#{1,2}\s+(?:Privacy|Terms|Conditions|Legal|Policy|Notice)[^\r\n]*)/i);
-      if (!isAmazonDoc && headingMatch && headingMatch.index !== undefined && (headingMatch.index < 4000 || body.slice(headingMatch.index).length > 1000)) {
+      const headingMatch = body.match(/(?:^|\n)(#{1,3}\s+(?:[^\r\n]{0,40}?(?:Privacy|Terms|Conditions|Legal|Policy|Notice|Agreement|Data Protection|Disclaimer))[^\r\n]*)/i);
+      if (!isAmazonDoc && headingMatch && headingMatch.index !== undefined && (headingMatch.index < 12000 || body.slice(headingMatch.index).length > 1000)) {
         body = body.slice(headingMatch.index).trim();
-        const firstHeading = body.match(/^#{1,2}\s+([^\r\n]+)/);
+        const firstHeading = body.match(/^#{1,3}\s+([^\r\n]+)/);
         if (firstHeading && firstHeading[1] && (!title || title === fallbackTitle)) {
           title = firstHeading[1].trim();
         }
@@ -6663,10 +6902,10 @@ class UniversalApiCrawler {
 
       text = body;
     } else {
-      // Extract document title from <title> tag
+      // Extract document title from <title> tag — preserve "Privacy Policy" / "Terms of Service" suffixes!
       const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
       title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : fallbackTitle;
-      title = title.replace(/\s*[|\-–—]\s*(?:Home|Privacy|Terms|Legal|Official|Website|Page).*$/i, '').trim();
+      title = title.replace(/\s*[|\-–—]\s*(?:Home|Official|Website|Page).*$/i, '').trim();
       title = this.decodeHtmlEntities(title).replace(/\s+/g, ' ').trim();
 
       // Isolate body or substantive content without naive div regex truncation
@@ -6734,18 +6973,66 @@ class UniversalApiCrawler {
 
       text = contentHtml;
 
-      // 1. Convert inline formatting first (bold, italic, links)
+      // 1. Convert inline formatting first (bold, italic, links — supporting attributes and resolving relative URLs)
+      const baseForLinks = canonicalUrl || pageUrl || '';
       text = text
-        .replace(/<strong>([\s\S]*?)<\/strong>/gi, '**$1**')
-        .replace(/<b>([\s\S]*?)<\/b>/gi, '**$1**')
-        .replace(/<em>([\s\S]*?)<\/em>/gi, '*$1*')
-        .replace(/<i>([\s\S]*?)<\/i>/gi, '*$1*')
-        .replace(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, label) => {
-          const cleanLabel = label.replace(/<[^>]+>/g, '').trim();
-          return cleanLabel ? `[${cleanLabel}](${href})` : '';
+        .replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, (_, inner) => {
+          const cleaned = inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          return cleaned ? ` **${cleaned}** ` : '';
+        })
+        .replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, (_, inner) => {
+          const cleaned = inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          return cleaned ? ` *${cleaned}* ` : '';
+        })
+        .replace(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, rawHref, label) => {
+          const cleanLabel = label.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          if (!cleanLabel) return '';
+          const hrefTrim = (rawHref || '').trim();
+          if (!hrefTrim || hrefTrim.startsWith('#') || hrefTrim.startsWith('javascript:')) {
+            return cleanLabel;
+          }
+          if (hrefTrim.startsWith('mailto:') || hrefTrim.startsWith('tel:')) {
+            return `[${cleanLabel}](${hrefTrim})`;
+          }
+          let resolvedHref = hrefTrim;
+          if (baseForLinks) {
+            try { resolvedHref = new URL(hrefTrim, baseForLinks).href; } catch { }
+          }
+          return `[${cleanLabel}](${resolvedHref})`;
         });
 
-      // 2. Convert block structural elements with single-line heading normalization (convert <br> first so line breaks inside <p> are preserved)
+      // 2. Convert HTML tables into valid GFM Markdown tables (with trailing pipes and header separator)
+      text = text.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner) => {
+        const rows = [];
+        const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+        let trm;
+        while ((trm = trRegex.exec(tableInner)) !== null) {
+          const cells = [];
+          const cellRegex = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
+          let cm;
+          while ((cm = cellRegex.exec(trm[1])) !== null) {
+            const cellText = cm[1]
+              .replace(/<br\s*\/?>/gi, ' ')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/\|/g, '\\|')
+              .replace(/\s+/g, ' ')
+              .trim();
+            cells.push(cellText || '—');
+          }
+          if (cells.length > 0) rows.push(cells);
+        }
+        if (rows.length === 0) return '\n';
+        const colCount = Math.max(...rows.map(r => r.length));
+        const normalizedRows = rows.map(r => {
+          const padded = [...r];
+          while (padded.length < colCount) padded.push('');
+          return `| ${padded.join(' | ')} |`;
+        });
+        const separator = `| ${Array(colCount).fill('---').join(' | ')} |`;
+        return `\n\n${normalizedRows[0]}\n${separator}\n${normalizedRows.slice(1).join('\n')}\n\n`;
+      });
+
+      // 3. Convert block structural elements with single-line heading normalization (convert <br> first so line breaks inside <p> are preserved)
       text = text
         .replace(/<br\s*\/?>/gi, '\n')
         .replace(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi, (_, inner) => `\n\n# ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
@@ -6753,16 +7040,16 @@ class UniversalApiCrawler {
         .replace(/<h3\b[^>]*>([\s\S]*?)<\/h3>/gi, (_, inner) => `\n\n### ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
         .replace(/<h[4-6]\b[^>]*>([\s\S]*?)<\/h[4-6]>/gi, (_, inner) => `\n\n#### ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
         .replace(/<hr\b[^>]*\/?>/gi, '\n\n---\n\n')
-        .replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, '\n$1')
-        .replace(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi, ' | $1')
+        .replace(/<dt\b[^>]*>([\s\S]*?)<\/dt>/gi, (_, inner) => `\n\n**${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}**\n`)
+        .replace(/<dd\b[^>]*>([\s\S]*?)<\/dd>/gi, (_, inner) => `${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
         .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_, inner) => `\n- ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}`)
         .replace(/<p\b[^>]*>([\s\S]*?)<\/p>/gi, (_, inner) => `\n\n${inner.replace(/<[^>]+>/g, ' ').replace(/[^\S\r\n]+/g, ' ').replace(/\s*\n\s*/g, '\n\n').trim()}\n\n`)
         .replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) => `\n\n> ${inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}\n\n`)
-        .replace(/<(?:div|section|aside)\b[^>]*>/gi, '\n')
-        .replace(/<\/(?:div|section|aside)>/gi, '\n');
+        .replace(/<(?:div|section|aside|article|main|header|address|summary|details|figcaption|caption)\b[^>]*>/gi, '\n')
+        .replace(/<\/(?:div|section|aside|article|main|header|address|summary|details|figcaption|caption)>/gi, '\n');
 
-      // Strip remaining HTML tags
-      text = text.replace(/<[^>]+>/g, '');
+      // Strip remaining HTML tags (use space to prevent gluing adjacent inline spans/cells together)
+      text = text.replace(/<[^>]+>/g, ' ');
 
       // Decode all HTML entities
       text = this.decodeHtmlEntities(text);
@@ -6944,7 +7231,12 @@ class UniversalApiCrawler {
       t.includes('/failover/css/akamai.css') ||
       t.includes('waf error page') ||
       t.includes('class="akamai-error') ||
-      (res.status === 200 && t.length < 600 && (t.includes('403 forbidden') || t.includes('access denied') || t.includes('blocked')))
+      t.includes('<title>access restricted</title>') ||
+      t.includes('access is blocked due to vpn') ||
+      t.includes('please disable your vpn') ||
+      t.includes('unsupported location') ||
+      t.includes('not available in your region') ||
+      (res.status === 200 && t.length < 2500 && !t.includes('<script src=') && (t.includes('403 forbidden') || t.includes('access denied') || t.includes('access restricted') || t.includes('request blocked')))
     );
   }
 
@@ -7046,10 +7338,31 @@ class UniversalApiCrawler {
             if (!origin.includes('://pay.') && (lowerRes.includes('://pay.') || lowerHref.includes('://pay.'))) {
               continue;
             }
-            if (lowerHref.includes('privacy') || lowerText.includes('privacy')) {
+            if (
+              lowerHref.includes('privacy') || lowerText.includes('privacy') ||
+              lowerHref.includes('data-protection') || lowerText.includes('data protection') ||
+              lowerHref.includes('datenschutz') || lowerText.includes('datenschutz') ||
+              lowerHref.includes('confidentialite') || lowerText.includes('confidentialité') || lowerText.includes('confidentialite') ||
+              lowerHref.includes('privacidad') || lowerText.includes('privacidad') ||
+              lowerHref.includes('privacidade') || lowerText.includes('privacidade')
+            ) {
               addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
             }
-            if (lowerHref.includes('terms') || lowerText.includes('terms') || lowerHref.includes('condition') || lowerText.includes('condition') || lowerHref.includes('tos') || lowerHref.includes('eula') || lowerHref.includes('carriage') || lowerHref.includes('disclaimer') || lowerText.includes('disclaimer')) {
+            if (
+              lowerHref.includes('terms') || lowerText.includes('terms') ||
+              lowerHref.includes('condition') || lowerText.includes('condition') ||
+              lowerHref.includes('user-agreement') || lowerText.includes('user agreement') ||
+              lowerHref.includes('/legal/ssa') || lowerHref.includes('/legal/consumer') ||
+              lowerText.includes('services agreement') || lowerText.includes('service agreement') ||
+              lowerText.includes('legal notice') ||
+              lowerHref.includes('/tos') || lowerHref.endsWith('tos') ||
+              lowerHref.includes('eula') || lowerHref.includes('carriage') ||
+              lowerHref.includes('disclaimer') || lowerText.includes('disclaimer') ||
+              lowerHref.includes('/agb') || lowerText.includes('nutzungsbedingungen') ||
+              lowerHref.includes('/cgu') || lowerHref.includes('mentions-legales') ||
+              lowerHref.includes('terminos') || lowerText.includes('términos') || lowerText.includes('terminos') ||
+              lowerHref.includes('termos') || lowerText.includes('termos')
+            ) {
               addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
             }
           }
@@ -7123,6 +7436,30 @@ class UniversalApiCrawler {
     };
 
     harvestLinksFromHtml(html, origin);
+
+    // Fast sitemap.xml legal link discovery when initial HTML has no explicit privacy/terms links (common in CSR/Next.js/localized sites)
+    if (origin && (discoveredPrivacyUrls.size === 0 || discoveredTermsUrls.size === 0)) {
+      try {
+        const smRes = await this.safeFetch(`${origin.replace(/\/+$/, '')}/sitemap.xml`, { timeout: 2500, customHeaders });
+        if (smRes?.ok && smRes?.text && smRes.text.includes('<loc>')) {
+          const locRegex = /<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/gi;
+          let lm;
+          let scanned = 0;
+          while ((lm = locRegex.exec(smRes.text)) !== null && scanned < 2000) {
+            scanned++;
+            const locUrl = this.decodeHtmlEntities(lm[1].trim());
+            const lowerLoc = locUrl.toLowerCase();
+            if (this.isStaticAssetUrl(locUrl)) continue;
+            if (lowerLoc.includes('privacy') || lowerLoc.includes('data-protection')) {
+              addDiscoveredLegalUrl(discoveredPrivacyUrls, locUrl);
+            }
+            if (lowerLoc.includes('terms') || lowerLoc.includes('conditions-of-use') || lowerLoc.includes('user-agreement') || lowerLoc.includes('/tos') || lowerLoc.includes('disclaimer')) {
+              addDiscoveredLegalUrl(discoveredTermsUrls, locUrl);
+            }
+          }
+        }
+      } catch { }
+    }
 
     // Check discoveredPages if available from chunk crawl
     if (discoveredPages && discoveredPages.size > 0) {
@@ -7316,20 +7653,25 @@ class UniversalApiCrawler {
     ];
 
     const primaryOrigins = [origin];
+    let altPrimaryOrigin = null;
     try {
       const u = new URL(origin);
       if (!u.hostname.startsWith('www.') && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(u.hostname) && !u.hostname.includes('localhost')) {
-        primaryOrigins.push(`${u.protocol}//www.${u.hostname}`);
+        altPrimaryOrigin = `${u.protocol}//www.${u.hostname}`;
       } else if (u.hostname.startsWith('www.')) {
-        primaryOrigins.push(`${u.protocol}//${u.hostname.replace(/^www\./, '')}`);
+        altPrimaryOrigin = `${u.protocol}//${u.hostname.replace(/^www\./, '')}`;
       }
     } catch { }
 
+    const coreAltPrivacyPaths = ['/privacy-policy/', '/privacy-policy', '/privacy/', '/privacy', '/legal/privacy-policy', '/legal/privacy', '/terms/privacy/', '/about/policies/privacy/', '/information/privacy.html', '/privacy-statement'];
+    const coreAltTermsPaths = ['/terms', '/terms/', '/terms-of-service', '/terms-of-service/', '/terms-of-use', '/terms-of-use/', '/terms-and-conditions', '/terms-and-conditions/', '/terms-conditions', '/legal/terms-of-service', '/legal/terms-and-conditions', '/terms/terms-of-use/'];
+
     const privacyCandidates = Array.from(new Set([
       ...Array.from(discoveredPrivacyUrls),
-      ...primaryOrigins.flatMap(po => primaryPrivacyPaths.map(p => `${po}${p}`)),
+      ...primaryPrivacyPaths.map(p => `${origin}${p}`),
+      ...(altPrimaryOrigin ? coreAltPrivacyPaths.map(p => `${altPrimaryOrigin}${p}`) : []),
       ...Array.from(candidateOrigins)
-        .filter(o => !primaryOrigins.includes(o) && !o.includes('://pay.'))
+        .filter(o => o !== origin && o !== altPrimaryOrigin && !o.includes('://pay.'))
         .flatMap(o => [
           `${o}/privacy/`,
           `${o}/privacy`,
@@ -7421,6 +7763,9 @@ class UniversalApiCrawler {
       '/legal/terms-of-use/',
       '/legal/terms',
       '/legal/terms/',
+      '/legal/user-agreement',
+      '/legal/ssa',
+      '/legal/consumer',
       '/policies/terms-of-service',
       '/policies/terms',
       '/disclaimer',
@@ -7457,9 +7802,10 @@ class UniversalApiCrawler {
 
     const termsCandidates = Array.from(new Set([
       ...Array.from(discoveredTermsUrls),
-      ...primaryOrigins.flatMap(po => primaryTermsPaths.map(p => `${po}${p}`)),
+      ...primaryTermsPaths.map(p => `${origin}${p}`),
+      ...(altPrimaryOrigin ? coreAltTermsPaths.map(p => `${altPrimaryOrigin}${p}`) : []),
       ...Array.from(candidateOrigins)
-        .filter(o => !primaryOrigins.includes(o) && !o.includes('://pay.'))
+        .filter(o => o !== origin && o !== altPrimaryOrigin && !o.includes('://pay.'))
         .flatMap(o => [
           `${o}/terms/`,
           `${o}/terms`,
@@ -7511,12 +7857,20 @@ class UniversalApiCrawler {
         const mTitleLower = (meta.title || '').toLowerCase();
         const candLower = (candidateUrl || meta.url || '').toLowerCase();
         const isUrlRelevant = docType === 'privacy'
-          ? (candLower.includes('privacy') || candLower.includes('data-protection') || candLower.includes('nodeid=468496') || candLower.includes('nodeid=gx7njq4zb8mhfrnj') || candLower.includes('nodeid=201909010'))
-          : (candLower.includes('terms') || candLower.includes('tos') || candLower.includes('condition') || candLower.includes('disclaimer') || candLower.includes('carriage') || candLower.includes('eula') || candLower.includes('website-policy') || candLower.includes('nodeid=508088') || candLower.includes('nodeid=glsbyfe9mgkkqxxm'));
+          ? (candLower.includes('privacy') || candLower.includes('data-protection') || candLower.includes('datenschutz') || candLower.includes('confidentialite') || candLower.includes('privacidad') || candLower.includes('privacidade') || candLower.includes('nodeid=468496') || candLower.includes('nodeid=gx7njq4zb8mhfrnj') || candLower.includes('nodeid=201909010'))
+          : (candLower.includes('terms') || candLower.includes('/tos') || candLower.includes('condition') || candLower.includes('user-agreement') || candLower.includes('/legal/ssa') || candLower.includes('/legal/consumer') || candLower.includes('disclaimer') || candLower.includes('carriage') || candLower.includes('eula') || candLower.includes('website-policy') || candLower.includes('/agb') || candLower.includes('/cgu') || candLower.includes('terminos') || candLower.includes('termos') || candLower.includes('nodeid=508088') || candLower.includes('nodeid=glsbyfe9mgkkqxxm'));
+
+        // Prevent cross-contamination (e.g. Cookie/Refund/Terms page accepted as Privacy Policy, or Privacy Policy accepted as Terms)
+        const isStrictlyOtherDoc = docType === 'privacy'
+          ? (/\b(?:cookie\s+(?:policy|notice|settings)|refund\s+policy|return\s+policy|shipping\s+policy|cancellation\s+policy|terms\s+of\s+(?:service|use)|terms\s+(?:and|&)\s+conditions)\b/i.test(mTitleLower) && !mTitleLower.includes('privacy') && !mTitleLower.includes('data protection') && !mTitleLower.includes('datenschutz'))
+          : (/\b(?:privacy\s+(?:policy|notice|statement)|cookie\s+(?:policy|notice)|data\s+protection|datenschutz)\b/i.test(mTitleLower) && !/\b(?:terms|conditions|agreement|disclaimer|carriage|eula|tos|agb|cgu|términos|terminos|termos)\b/i.test(mTitleLower));
+        if (isStrictlyOtherDoc) {
+          return null;
+        }
 
         const isTitleRelevant = docType === 'privacy'
-          ? (mTitleLower.includes('privacy') || mTitleLower.includes('policy') || mTitleLower.includes('data') || mTitleLower.includes('protection') || mTitleLower.includes('cookie') || mTitleLower.includes('notice'))
-          : (mTitleLower.includes('terms') || mTitleLower.includes('condition') || mTitleLower.includes('use') || mTitleLower.includes('agreement') || mTitleLower.includes('carriage') || mTitleLower.includes('legal') || mTitleLower.includes('policy') || mTitleLower.includes('disclaimer'));
+          ? (mTitleLower.includes('privacy') || mTitleLower.includes('data protection') || mTitleLower.includes('personal data') || mTitleLower.includes('datenschutz') || mTitleLower.includes('confidentialité') || mTitleLower.includes('confidentialite') || mTitleLower.includes('privacidad') || mTitleLower.includes('privacidade') || (mTitleLower.includes('notice') && candLower.includes('privacy')) || (mTitleLower.includes('policy') && candLower.includes('privacy')))
+          : (/\b(?:terms|conditions?|acceptable\s+use|terms\s+of\s+use|user\s+agreement|agreement|carriage|disclaimer|eula|tos|website\s+policy|legal\s+notice|agb|cgu|nutzungsbedingungen|mentions\s+légales|términos|terminos|termos)\b/i.test(mTitleLower) || (mTitleLower.includes('legal') && isUrlRelevant));
 
         let candPath = '';
         try { candPath = new URL(meta.url || candidateUrl).pathname; } catch { }
@@ -7549,6 +7903,7 @@ class UniversalApiCrawler {
       };
 
       const wafBypassFailsByHost = new Map();
+      const spaShellHitsByHost = new Map();
 
       const probeSingle = async (rawCandidateUrl, probeOpts = {}) => {
         try {
@@ -7562,6 +7917,10 @@ class UniversalApiCrawler {
           try { uHost = new URL(u).hostname.toLowerCase(); } catch { }
           const hostBypassFails = wafBypassFailsByHost.get(uHost) || 0;
           if (!isExplicitUrl(u) && hostBypassFails >= 3) {
+            return null;
+          }
+          // If this host already served identical SPA root shells on 3+ speculative paths, skip further speculative probes so SPA JS extractor runs immediately
+          if (!isExplicitUrl(u) && (spaShellHitsByHost.get(uHost) || 0) >= 3) {
             return null;
           }
 
@@ -7579,7 +7938,7 @@ class UniversalApiCrawler {
           } : undefined;
 
           const r = await this.safeFetch(u, {
-            timeout: isExplicitUrl(u) ? 6000 : 3500,
+            timeout: isExplicitUrl(u) ? 6500 : 5000,
             customHeaders,
             ...(probeHeaders ? { headers: probeHeaders } : {})
           });
@@ -7598,15 +7957,17 @@ class UniversalApiCrawler {
             }
 
             const candTitle = (r.text.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').trim().toLowerCase();
-            const isCatchAllByTitle = Boolean(homeTitle && candTitle && homeTitle === candTitle && !candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('legal') && !candTitle.includes('condition') && !candTitle.includes('policy') && !candTitle.includes('statement'));
-            const isCatchAllByLength = Boolean(html && Math.abs(r.text.length - html.length) < 3000 && (isCatchAllByTitle || (!candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('condition') && !candTitle.includes('policy') && !candTitle.includes('statement'))));
+            const h1Match = (r.text.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || '').toLowerCase();
+            const h1MentionsLegal = h1Match.includes('privacy') || h1Match.includes('terms') || h1Match.includes('policy') || h1Match.includes('condition') || h1Match.includes('legal') || h1Match.includes('statement') || h1Match.includes('agreement') || h1Match.includes('carriage');
+            const isCatchAllByTitle = Boolean(homeTitle && candTitle && homeTitle === candTitle && !h1MentionsLegal && !candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('legal') && !candTitle.includes('condition') && !candTitle.includes('policy') && !candTitle.includes('statement'));
+            const isCatchAllByLength = Boolean(html && Math.abs(r.text.length - html.length) < 3000 && !h1MentionsLegal && (isCatchAllByTitle || (!candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('condition') && !candTitle.includes('policy') && !candTitle.includes('statement'))));
             const isCatchAllFallback = (html && r.text.length === html.length && r.text === html) || isCatchAllByTitle || isCatchAllByLength;
             const is404Page = lowerText.includes('<title>404') || lowerText.includes('page not found') || lowerText.includes('404 not found') || (r.status === 200 && r.text.length < 800 && lowerText.includes('error'));
 
             // Reject redirects to root homepage unless page title itself explicitly mentions legal terms
             let finalPath = '';
             try { finalPath = new URL(r.finalUrl || u).pathname; } catch { }
-            const isRedirectToHome = (finalPath === '/' || finalPath === '') && !candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('policy') && !candTitle.includes('legal');
+            const isRedirectToHome = (finalPath === '/' || finalPath === '') && !h1MentionsLegal && !candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('policy') && !candTitle.includes('legal');
             if (isRedirectToHome) {
               return null;
             }
@@ -7618,8 +7979,6 @@ class UniversalApiCrawler {
 
             // Validate that the page is an authentic legal policy and not a general product or booking landing page with a stray footer cookie notice
             const titleMentionsLegal = candTitle.includes('privacy') || candTitle.includes('terms') || candTitle.includes('policy') || candTitle.includes('condition') || candTitle.includes('legal') || candTitle.includes('statement') || candTitle.includes('agreement') || candTitle.includes('carriage') || candTitle.includes('disclaimer');
-            const h1Match = (r.text.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || '').toLowerCase();
-            const h1MentionsLegal = h1Match.includes('privacy') || h1Match.includes('terms') || h1Match.includes('policy') || h1Match.includes('condition') || h1Match.includes('legal') || h1Match.includes('statement') || h1Match.includes('agreement') || h1Match.includes('carriage');
             const h2Match = (r.text.match(/<h2\b[^>]*>([\s\S]*?)<\/h2>/i)?.[1] || '').toLowerCase();
             const h2MentionsLegal = h2Match.includes('privacy') || h2Match.includes('terms') || h2Match.includes('policy') || h2Match.includes('condition') || h2Match.includes('legal') || h2Match.includes('statement') || h2Match.includes('agreement');
             const uLower = u.toLowerCase();
@@ -7818,10 +8177,27 @@ class UniversalApiCrawler {
             lowerU.includes('legal') ||
             lowerU.includes('tos');
 
-          const isSpaEmptyShell = r?.status === 200 && r?.text && r.text.length < 2500 && r.text.includes('id="root"') && !lowerText.includes('<h1>') && !lowerText.includes('<p>');
+          const strippedBodyWords = (r?.status === 200 && r?.text && r.text.length < 15000)
+            ? r.text
+                .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+                .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+                .replace(/<[^>]+>/g, ' ')
+                .split(/\s+/)
+                .filter(Boolean).length
+            : 999;
+          const isSpaEmptyShell = Boolean(
+            r?.status === 200 && r?.text && (
+              (r.text.length < 12000 && /(?:id=["'](?:root|app|__next|__nuxt|svelte|main)["']|<app-root\b)/i.test(r.text) && strippedBodyWords < 45) ||
+              (r.text.length < 2500 && !lowerText.includes('<h1>') && !lowerText.includes('<p>') && strippedBodyWords < 30)
+            )
+          );
+          if (isSpaEmptyShell && uHost) {
+            spaShellHitsByHost.set(uHost, (spaShellHitsByHost.get(uHost) || 0) + 1);
+          }
+          // Only trigger expensive Jina headless relay on SPA empty shells when the link was explicitly harvested (not speculative 404/catch-all shells)
           const isActivelyChallenged = Boolean(
             r && r.status > 0 && (
-              isSpaEmptyShell ||
+              (isSpaEmptyShell && isExplicitUrl(u)) ||
               [202, 403, 429, 503].includes(r.status) ||
               (r.status === 200 && this.isFirewallBlocked(r))
             )
@@ -7976,7 +8352,14 @@ class UniversalApiCrawler {
         } catch { }
 
         const l = url.toLowerCase();
+        let lPath = '';
+        try { lPath = new URL(url).pathname.toLowerCase(); } catch { }
         if (type === 'privacy') {
+          // Universal canonical paths on primary origin MUST ALWAYS rank in Batch 0
+          if (lPath === '/privacy-policy' || lPath === '/privacy-policy/') score += 120;
+          else if (lPath === '/privacy' || lPath === '/privacy/') score += 115;
+          else if (lPath === '/legal/privacy-policy' || lPath === '/legal/privacy-policy/' || lPath === '/legal/privacy' || lPath === '/legal/privacy/') score += 110;
+          else if (lPath === '/privacy_policy' || lPath === '/privacy_policy/' || lPath === '/privacy.html') score += 105;
           if (l.includes('nodeid=468496') || l.includes('nodeid=gx7njq4zb8mhfrnj') || l.includes('nodeid=201909010')) score += 95;
           if (l.includes('privacystatement') || l.includes('privacy-statement')) score += 85;
           if (l.includes('github-privacy-statement') || l.includes('github-general-privacy-statement') || l.includes('site-policy/privacy-policies') || l.includes('site/privacy')) score += 50;
@@ -7989,6 +8372,12 @@ class UniversalApiCrawler {
           if (l.includes('terms-of-use') || l.includes('terms-of-service')) score -= 25;
           if (l.includes('carriage')) score -= 30;
         } else {
+          // Universal canonical terms paths on primary origin MUST ALWAYS rank in Batch 0
+          if (lPath === '/terms' || lPath === '/terms/' || lPath === '/terms-of-service' || lPath === '/terms-of-service/') score += 120;
+          else if (lPath === '/terms-of-use' || lPath === '/terms-of-use/' || lPath === '/terms-and-conditions' || lPath === '/terms-and-conditions/') score += 115;
+          else if (lPath === '/terms-conditions' || lPath === '/terms-conditions/' || lPath === '/legal/terms-of-service' || lPath === '/legal/terms-and-conditions' || lPath === '/legal/terms') score += 110;
+          else if (lPath === '/tos' || lPath === '/tos/' || lPath === '/terms.html') score += 105;
+          else if (lPath === '/legal/user-agreement' || lPath === '/legal/ssa' || lPath === '/legal/consumer') score += 95;
           if (l.includes('nodeid=508088') || l.includes('nodeid=glsbyfe9mgkkqxxm')) score += 95;
           if (l.includes('github-terms-of-service') || l.includes('site-policy/github-terms') || l.includes('site/terms')) score += 50;
           if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('policies/terms') || l.includes('about/policies/terms') || l.includes('information/terms') || l.includes('loyalty/terms') || l.includes('terms-and-conditions.html') || l.includes('conditions-of-carriage')) score += 45;
@@ -8010,11 +8399,10 @@ class UniversalApiCrawler {
         const validDirectExplicit = directExplicitResults.find(Boolean);
         if (validDirectExplicit) return validDirectExplicit;
 
-        // Pass 2: Fallback to Jina / WAF bypass only if all direct explicit probes failed
-        for (const u of explicitBatch.slice(0, 2)) {
-          const doc = await probeSingle(u, { skipRelay: false });
-          if (doc) return doc;
-        }
+        // Pass 2: Parallel fallback to Jina / WAF bypass across top explicit links if direct probes failed
+        const relayExplicitResults = await Promise.all(explicitBatch.slice(0, 4).map(u => probeSingle(u, { skipRelay: false })));
+        const validRelayExplicit = relayExplicitResults.find(Boolean);
+        if (validRelayExplicit) return validRelayExplicit;
       }
 
       // 2. Parallel batched probes for conventional paths (sorted by priority score)
@@ -8239,9 +8627,14 @@ class UniversalApiCrawler {
         return (bLegal + bPrimary) - (aLegal + aPrimary);
       });
 
-      // Probe candidate first-party bundle scripts (up to 8)
-      for (const sUrl of sortedScripts.slice(0, 8)) {
+      // Probe candidate first-party bundle scripts (dynamically enqueueing any lazy legal chunks referenced in entry bundles)
+      const scriptQueue = sortedScripts.slice(0, 10);
+      const inspectedScripts = new Set();
+      while (scriptQueue.length > 0 && inspectedScripts.size < 14) {
         if (privacyPolicy && termsOfService) break;
+        const sUrl = scriptQueue.shift();
+        if (!sUrl || inspectedScripts.has(sUrl)) continue;
+        inspectedScripts.add(sUrl);
 
         let jsCode = scriptContents?.get?.(sUrl);
         if (!jsCode) {
@@ -8252,6 +8645,18 @@ class UniversalApiCrawler {
         }
 
         if (!jsCode || typeof jsCode !== 'string' || jsCode.length < 300) continue;
+
+        // Discover lazy-loaded legal chunk imports inside freshly fetched entry bundles (crucial for /api/legal standalone probes!)
+        const lazyChunkMatches = jsCode.match(/["']([a-zA-Z0-9_\-\.\/]*(?:privacy|terms|legal|policy)[a-zA-Z0-9_\-\.]*\.js)["']/gi) || [];
+        for (const cm of lazyChunkMatches) {
+          const clean = cm.slice(1, -1);
+          try {
+            const resolved = new URL(clean.startsWith('/') ? clean : (sUrl.includes('/assets/') ? `/assets/${clean.replace(/^\.\//, '')}` : clean), sUrl).href;
+            if (!inspectedScripts.has(resolved) && !scriptQueue.includes(resolved)) {
+              scriptQueue.unshift(resolved);
+            }
+          } catch { }
+        }
 
         // 1. Discover client-side router paths
         const discoveredPaths = { privacy: null, terms: null };
@@ -8520,11 +8925,17 @@ class UniversalApiCrawler {
 
               const childrenStr = props.slice(childrenIdx + 9);
               const strRegex = /["']([^"']{2,})["']|`([^`]{2,})`/g;
+              const htmlTagSkip = new Set(['strong', 'span', 'em', 'code', 'small', 'div', 'svg', 'path', 'button', 'label', 'input', 'section', 'article', 'header', 'footer', 'main', 'nav', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'br', 'hr', 'img', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
               let sm;
               const parts = [];
               while ((sm = strRegex.exec(childrenStr)) !== null) {
                 const val = sm[1] || sm[2] || '';
+                const valLower = val.trim().toLowerCase();
                 if (
+                  !htmlTagSkip.has(valLower) &&
+                  !/\.jsxs?\s*\(/i.test(val) &&
+                  !/(?:^|[\s,{])children\s*:/i.test(val) &&
+                  !/(?:^|[\s,{])href\s*:/i.test(val) &&
                   !val.includes('className') &&
                   !val.includes('font-') &&
                   !val.includes('text-') &&
@@ -8541,15 +8952,20 @@ class UniversalApiCrawler {
                   !val.startsWith('mailto:') &&
                   !val.startsWith('#')
                 ) {
-                  const cleaned = val.replace(/\\"/g, '"').replace(/\\'/g, "'").replace(/\\n/g, ' ').trim();
-                  if (cleaned && !parts.includes(cleaned)) {
+                  const cleaned = val
+                    .replace(/\\"/g, '"')
+                    .replace(/\\'/g, "'")
+                    .replace(/\\n/g, ' ')
+                    .replace(/,\s*[a-zA-Z0-9_$]+\.jsxs?\([\s\S]*$/i, '')
+                    .trim();
+                  if (cleaned && cleaned.length > 1 && !parts.includes(cleaned)) {
                     parts.push(cleaned);
                   }
                 }
               }
 
-              const combined = parts.join(' ').replace(/\s+/g, ' ').trim();
-              if (combined && combined.length > 3) {
+              const combined = parts.join(' ').replace(/\s+/g, ' ').replace(/\s+([.,;:])/g, '$1').trim();
+              if (combined && combined.length > 10 && !/^(?:Data Used|Purpose|Retention):?$/i.test(combined)) {
                 if (tag === 'h1') lines.push(`# ${combined}`);
                 else if (tag === 'h2') lines.push(`## ${combined}`);
                 else if (tag === 'h3') lines.push(`### ${combined}`);

@@ -387,7 +387,7 @@ CREATE TABLE orders (
   // 2. Analyze by File / ZIP Upload
   const handleScanUpload = async () => {
     if (!selectedFile) {
-      setErrorMessage('Please select a .zip archive or schema file to upload.');
+      setErrorMessage('Please select a .zip archive, .har traffic capture, or schema file to upload.');
       return;
     }
 
@@ -405,20 +405,21 @@ CREATE TABLE orders (
     });
   };
 
-  // 3. Analyze by Pasted Code / Schema
+  // 3. Analyze by Pasted Code / Schema / HAR JSON
   const handleScanPaste = async () => {
     if (!pastedCode.trim()) {
-      setErrorMessage('Please paste SQL DDL, Prisma schema, or ORM models.');
+      setErrorMessage('Please paste SQL DDL, Prisma schema, ORM models, or browser .har JSON.');
       return;
     }
 
+    const isPastedHar = pastedCode.trim().startsWith('{') && pastedCode.includes('"entries"') && pastedCode.includes('"log"');
     await executeScanWithStages((signal) => fetch('/api/paste', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         code: pastedCode,
-        fileType: pastedCode.includes('model ') ? 'schema.prisma' : 'schema.sql',
-        projectName: 'Custom Schema Ingestion'
+        fileType: isPastedHar ? 'capture.har' : (pastedCode.includes('model ') ? 'schema.prisma' : 'schema.sql'),
+        projectName: isPastedHar ? 'HAR Traffic Capture' : 'Custom Schema Ingestion'
       }),
       signal
     }), (data) => {
@@ -806,10 +807,10 @@ CREATE TABLE orders (
           {ingestMode === 'UPLOAD' && (
             <div>
               <label className="field-label">
-                Upload Project .ZIP Archive or Schema Files
+                Upload Project .ZIP Archive, Browser .HAR Capture, or Schema Files
               </label>
               <p className="field-hint" style={{ marginTop: '-0.1rem', marginBottom: '0.6rem' }}>
-                Parsed in memory on this machine — archives are never uploaded to any cloud.
+                Parsed in memory on this machine — archives &amp; HAR captures are never uploaded to any cloud (auth tokens are automatically redacted).
               </p>
               <div
                 onClick={() => fileInputRef.current?.click()}
@@ -846,21 +847,21 @@ CREATE TABLE orders (
                   type="file"
                   ref={fileInputRef}
                   onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
-                  accept=".zip,.sql,.prisma,.py,.ts,.js,.json"
+                  accept=".zip,.har,.sql,.prisma,.py,.ts,.js,.json"
                   className="hidden"
                 />
                 <div className={`h-11 w-11 rounded-xl mx-auto mb-3 flex items-center justify-center border transition-colors ${isDragging ? 'bg-brand text-white border-brand shadow-glow' : 'bg-surface-raised text-muted border-border'}`}>
                   <UploadCloud className="h-5 w-5" />
                 </div>
                 <div className="text-[13px] font-bold text-foreground tracking-tight">
-                  {selectedFile ? selectedFile.name : isDragging ? 'Drop archive file here' : 'Click to browse or drop files here'}
+                  {selectedFile ? selectedFile.name : isDragging ? 'Drop archive or .har file here' : 'Click to browse or drop files here'}
                 </div>
                 <p className="text-[11px] text-muted mt-1">
-                  Repository ZIPs, .sql DDL, Prisma schemas, Python models
+                  Repository ZIPs, Browser .har captures (DevTools Network → Export HAR), .sql DDL, Prisma schemas
                 </p>
                 <div className="mt-3 flex items-center justify-center gap-1.5 flex-wrap">
-                  {['.zip', '.sql', '.prisma', '.py', '.ts', '.js', '.json'].map((ext) => (
-                    <span key={ext} className="px-1.5 py-0.5 rounded-md bg-surface-raised border border-border text-[10px] font-mono font-medium text-muted">
+                  {['.zip', '.har', '.sql', '.prisma', '.py', '.ts', '.js', '.json'].map((ext) => (
+                    <span key={ext} className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono font-medium ${ext === '.har' ? 'bg-brand/10 border-brand/30 text-brand font-bold' : 'bg-surface-raised border-border text-muted'}`}>
                       {ext}
                     </span>
                   ))}
@@ -1052,7 +1053,9 @@ CREATE TABLE audit_logs (
                 <div className="flex items-center justify-between px-3 py-1.5 border-b border-border-subtle bg-surface-subtle">
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold text-foreground">
                     <FileCode className="h-3.5 w-3.5 text-brand" />
-                    {pastedCode.includes('model ') ? 'schema.prisma' : 'schema.sql'}
+                    {pastedCode.trim().startsWith('{') && pastedCode.includes('"entries"') && pastedCode.includes('"log"')
+                      ? 'capture.har (HTTP Archive)'
+                      : (pastedCode.includes('model ') ? 'schema.prisma' : 'schema.sql')}
                   </span>
                   <span className="text-[10px] font-mono text-muted tabular-nums">
                     {pastedCode.split('\n').length} lines · {(pastedCode.length / 1024).toFixed(1)} KB
@@ -1062,7 +1065,7 @@ CREATE TABLE audit_logs (
                   value={pastedCode}
                   onChange={(e) => setPastedCode(e.target.value)}
                   rows={8}
-                  placeholder="Paste CREATE TABLE ... or model User { ... }"
+                  placeholder="Paste CREATE TABLE ..., model User { ... }, or Browser .har JSON"
                   spellCheck={false}
                   className="w-full p-3.5 text-xs bg-transparent border-0 rounded-none text-foreground font-mono placeholder:text-muted resize-y focus:ring-0"
                 />

@@ -311,13 +311,14 @@ export function getApiEndpointsBreakdown(analysisData, groupBy = 'auto') {
     }).length;
     const isAuthenticMultiRolePortal = roleDomainsCount >= 4 && (hasStudent || hasMentor || hasTpo) && (roleEndpointsCount >= 8 && (roleEndpointsCount / (normalizedEndpoints.length || 1) >= 0.20 || normalizedEndpoints.length <= 1500));
 
-    // When there are between 2 and 25 subdomains, they represent distinct microservice clusters/gateways.
-    // When there are >25 subdomains (e.g. 500+ or 7000+ wildcard/tenant subdomains), grouping by semantic resource
-    // provides the true architectural service distribution rather than thousands of fragmented 1-endpoint items.
-    if (subdomainsWithEndpoints.size > 1 && subdomainsWithEndpoints.size <= 25 && (subdomainsWithEndpoints.size >= roleDomainsCount || subdomainsWithEndpoints.size >= 3)) {
-      effectiveStrategy = 'subdomain';
-    } else if (isAuthenticMultiRolePortal) {
+    // Precedence:
+    // 1. Authentic Multi-Role Portals (e.g. Admin, Student, Mentor, TPO, Employer, Public -> exact 6 Role APIs)
+    // 2. Microservice Subdomain Clusters (2..25 subdomains with endpoints)
+    // 3. WordPress /wp-json/* namespaces or Semantic Resources (>25 subdomains / tenant meshes)
+    if (isAuthenticMultiRolePortal) {
       effectiveStrategy = 'domain';
+    } else if (subdomainsWithEndpoints.size > 1 && subdomainsWithEndpoints.size <= 25 && (subdomainsWithEndpoints.size >= roleDomainsCount || subdomainsWithEndpoints.size >= 3)) {
+      effectiveStrategy = 'subdomain';
     } else if (hasWpJson) {
       effectiveStrategy = 'resource';
     } else if (subdomainsWithEndpoints.size > 1 && subdomainsWithEndpoints.size <= 25) {

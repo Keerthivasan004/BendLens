@@ -85,7 +85,7 @@ Requires `?path=` and returns a freshly computed analysis for that path (no shar
 ---
 
 ## 4. POST `/api/paste`
-Parses raw pasted SQL DDL, Prisma schemas, or code text into an architecture AST in memory.
+Parses raw pasted SQL DDL, Prisma schemas, code text, or Browser `.har` (HTTP Archive 1.2) JSON into an architecture AST in memory (automatically redacting auth credentials).
 - **Request Body**:
   ```json
   {
@@ -98,7 +98,7 @@ Parses raw pasted SQL DDL, Prisma schemas, or code text into an architecture AST
 ---
 
 ## 5. POST `/api/upload`
-Uploads and resiliently extracts a `.zip` archive into a sanitized temporary directory and runs `ProjectAnalyzer.analyze`.
+Uploads and resiliently extracts a `.zip` archive, Browser `.har` (HTTP Archive 1.2) traffic capture, or schema file into a sanitized temporary directory and runs `ProjectAnalyzer.analyzeAsync` (synthesizing multi-subdomain OpenAPI 3.0 specs and observed JSON schemas for `.har` files with automatic credential redaction).
 - **Request Format**: `multipart/form-data` with field `file`.
 
 ---

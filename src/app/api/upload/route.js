@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import ProjectAnalyzer from '@/lib/analyzer';
+import ApiSpecSynthesizer from '@/lib/apiSpecSynthesizer';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -176,9 +177,45 @@ export async function POST(request) {
     fs.mkdirSync(extractDir, { recursive: true });
 
     const isZip = safeFileName.toLowerCase().endsWith('.zip');
+    const isHarByExt = safeFileName.toLowerCase().endsWith('.har');
+    const isJsonByExt = safeFileName.toLowerCase().endsWith('.json');
+    let harSynthesis = null;
 
     if (isZip) {
       extractZipSafely(buffer, extractDir);
+    } else if (isHarByExt || isJsonByExt) {
+      let parsedHar = null;
+      try {
+        const text = buffer.toString('utf-8');
+        if (text.trim().startsWith('{')) {
+          const obj = JSON.parse(text);
+          if (ApiSpecSynthesizer.isHarPayload(obj)) {
+            parsedHar = obj;
+          }
+        }
+      } catch { }
+
+      if (parsedHar) {
+        harSynthesis = ApiSpecSynthesizer.synthesizeFromHar(parsedHar, safeFileName);
+        if (harSynthesis.totalEndpoints === 0) {
+          return NextResponse.json(
+            { success: false, error: 'No API endpoints were found in the uploaded HAR file. Ensure XHR/Fetch requests were captured before exporting.' },
+            { status: 400 }
+          );
+        }
+        fs.writeFileSync(path.join(extractDir, 'openapi.json'), JSON.stringify(harSynthesis.openApiSpec), 'utf-8');
+        if (harSynthesis.sqlSchema) {
+          fs.writeFileSync(path.join(extractDir, 'schema.sql'), harSynthesis.sqlSchema, 'utf-8');
+        }
+      } else if (isHarByExt) {
+        return NextResponse.json(
+          { success: false, error: 'Invalid .har file: expected HAR 1.2 JSON with log.entries.' },
+          { status: 400 }
+        );
+      } else {
+        const targetFilePath = path.join(extractDir, safeFileName);
+        fs.writeFileSync(targetFilePath, buffer);
+      }
     } else {
       // Single file upload (.sql, .prisma, .py, etc.)
       const targetFilePath = path.join(extractDir, safeFileName);
@@ -206,10 +243,52 @@ export async function POST(request) {
 
     // Analyze extracted project
     const result = await ProjectAnalyzer.analyzeAsync(targetAnalyzeDir);
-    const baseProjectName = safeFileName.replace(/\.zip$/i, '') || path.basename(targetAnalyzeDir);
-    result.projectName = baseProjectName;
-    
+    if (harSynthesis) {
+      result.projectName = harSynthesis.projectName || safeFileName.replace(/\.har$/i, '');
+      result.projectPath = harSynthesis.targetUrl || safeFileName;
+      result.targetUrl = harSynthesis.targetUrl || '';
+      result.isUrlCrawl = true;
+      result.openApiSpec = harSynthesis.openApiSpec;
+      result.subdomains = harSynthesis.subdomains;
+      result.liveSubdomains = harSynthesis.liveSubdomains;
+      result.historicalSubdomains = harSynthesis.historicalSubdomains;
+      result.subdomainStatusMap = harSynthesis.subdomainStatusMap;
+      result.subdomainCounts = harSynthesis.subdomainCounts;
+      result.scannedFilesCount = harSynthesis.totalEntriesScanned || 1;
+      result.crawlerTelemetry = {
+        targetUrl: harSynthesis.targetUrl || safeFileName,
+        crawlStatus: 'success',
+        discoveryStrategy: 'har_traffic_capture',
+        chunksCrawledCount: harSynthesis.totalEntriesScanned || 1,
+        totalEndpointsCount: harSynthesis.totalEndpoints,
+        normalCrawlCount: harSynthesis.totalEndpoints,
+        deepCrawlCount: harSynthesis.totalEndpoints,
+        lazyLoadedEndpointsCount: 0,
+        subdomains: harSynthesis.subdomains,
+        liveSubdomains: harSynthesis.liveSubdomains,
+        historicalSubdomains: harSynthesis.historicalSubdomains,
+        subdomainStatusMap: harSynthesis.subdomainStatusMap,
+        subdomainCounts: harSynthesis.subdomainCounts,
+        backendDomains: harSynthesis.backendDomains,
+        frameworksDetected: ['HAR Traffic Capture', ...harSynthesis.authModes],
+        notice: `Extracted ${harSynthesis.totalEndpoints} authentic API operations across ${harSynthesis.subdomains.length} hosts from ${harSynthesis.totalEntriesScanned} HAR entries locally in memory (credentials redacted).`
+      };
+      if (result.personas?.developer) {
+        result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
+      }
+      if (!result.endpoints || result.endpoints.length === 0) {
+        result.endpoints = result.code?.endpoints || [];
+      }
+    } else {
+      const baseProjectName = safeFileName.replace(/\.zip$/i, '') || path.basename(targetAnalyzeDir);
+      result.projectName = baseProjectName;
+    }
+
     saveToHistory(result);
+
+    try {
+      fs.rmSync(extractDir, { recursive: true, force: true });
+    } catch { }
 
     return NextResponse.json({ success: true, data: result });
   } catch (error) {

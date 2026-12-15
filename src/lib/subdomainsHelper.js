@@ -44,10 +44,16 @@ export function getSubdomainsInventory(data) {
 
   const endpointCounts = {};
   const endpointsMap = {};
+  const seenEndpoints = new Set();
   const countEndpoint = (sub, ep) => {
     if (!sub) return;
     const clean = sub.toLowerCase().trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].replace(/^www\./, '');
     if (clean) {
+      const epKey = ep ? `${clean}|${String(ep.method || 'GET').toUpperCase()}|${ep.path || '/'}` : null;
+      if (epKey) {
+        if (seenEndpoints.has(epKey)) return;
+        seenEndpoints.add(epKey);
+      }
       endpointCounts[clean] = (endpointCounts[clean] || 0) + 1;
       if (!endpointsMap[clean]) endpointsMap[clean] = [];
       if (ep) endpointsMap[clean].push(ep);
@@ -67,11 +73,12 @@ export function getSubdomainsInventory(data) {
   if (data.openApiSpec?.paths) {
     Object.entries(data.openApiSpec.paths).forEach(([routePath, methodsObj]) => {
       if (methodsObj && typeof methodsObj === 'object') {
+        const cleanPath = routePath.startsWith('//') ? '/' + routePath.slice(2).split('/').slice(1).join('/') : routePath;
         Object.entries(methodsObj).forEach(([method, op]) => {
           if (op?.['x-subdomain']) {
             add(op['x-subdomain']);
             countEndpoint(op['x-subdomain'], {
-              path: routePath,
+              path: cleanPath,
               method: method.toUpperCase(),
               summary: op.summary || '',
               description: op.description || ''

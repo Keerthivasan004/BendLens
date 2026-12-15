@@ -838,6 +838,411 @@ class ApiSpecSynthesizer {
       subdomains: Array.from(discoveredSubdomains)
     };
   }
+
+  /**
+   * Check whether a parsed JSON object is a valid HTTP Archive (HAR 1.2) payload.
+   */
+  static isHarPayload(obj) {
+    return Boolean(obj && typeof obj === 'object' && obj.log && Array.isArray(obj.log.entries));
+  }
+
+  /**
+   * Canonicalize dynamic path segments (numeric IDs, UUIDs, Mongo ObjectIds, opaque tokens)
+   * into clean OpenAPI template parameters without mangling named route segments.
+   */
+  static canonicalizeHarPath(rawPathname) {
+    if (!rawPathname || typeof rawPathname !== 'string') return '/';
+    const clean = rawPathname.split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+    const segments = clean.split('/').filter(Boolean);
+    if (segments.length === 0) return '/';
+
+    const normalized = segments.map((seg) => {
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return '{uuid}';
+      if (/^[0-9a-f]{24}$/i.test(seg)) return '{id}';
+      if (/^\d{1,20}$/.test(seg)) return '{id}';
+      if (/^[A-Za-z0-9_-]{32,}$/.test(seg) && /\d/.test(seg) && /[a-zA-Z]/.test(seg)) return '{token}';
+      return seg;
+    });
+
+    return '/' + normalized.join('/');
+  }
+
+  /**
+   * Synthesize a complete OpenAPI 3.0 specification, multi-subdomain inventory,
+   * auth/tech-stack metadata, and observed JSON schemas from a Browser/Proxy HAR (.har) file.
+   *
+   * 100% Local-First, In-Memory, Zero Cloud Leakage. Redacts all Authorization/Cookie secrets.
+   */
+  static synthesizeFromHar(harData, sourceFileName = 'capture.har') {
+    const entries = Array.isArray(harData?.log?.entries) ? harData.log.entries : [];
+    const SubdomainScanner = require('./subdomainScanner');
+
+    const ignoredTrackerDomains = [
+      'google-analytics.com', 'googletagmanager.com', 'doubleclick.net', 'googlesyndication.com',
+      'googleadservices.com', 'facebook.net', 'connect.facebook.net', 'analytics.tiktok.com',
+      'clarity.ms', 'hotjar.com', 'hotjar.io', 'segment.io', 'segment.com', 'mixpanel.com',
+      'amplitude.com', 'fullstory.com', 'logrocket.io', 'sentry.io', 'bugsnag.com',
+      'datadoghq.com', 'newrelic.com', 'nr-data.net', 'intercom.io', 'crisp.chat',
+      'fonts.googleapis.com', 'fonts.gstatic.com', 'use.typekit.net', 'cdnjs.cloudflare.com',
+      'unpkg.com', 'jsdelivr.net', 'criteo.com', 'criteo.net', 'bat.bing.com',
+      'scorecardresearch.com', 'quantserve.com', 'adnxs.com', 'taboola.com', 'outbrain.com',
+      'cookielaw.org', 'onetrust.com', 'cookiebot.com', 'trustarc.com', 'challenges.cloudflare.com',
+      'recaptcha.net', 'hcaptcha.com'
+    ];
+
+    const staticAssetExtRegex = /\.(?:png|jpg|jpeg|gif|svg|ico|webp|avif|bmp|tiff|css|scss|less|js|mjs|cjs|map|woff|woff2|ttf|eot|otf|mp4|webm|mp3|wav|ogg|avi|mov|pdf|zip|gz|tar|wasm)$/i;
+    const apiPathPattern = /(?:^|\/)(?:api|api-\d+(?:\.\d+)?|_api|v[1-9]|rest|graphql|gql|rpc|trpc|oauth|oauth2|auth|sso|wp-json|webhooks?|internal|public|backend|gateway|service|services|rpc|query|mutate)(?:\/|$)/i;
+    const apiHostPattern = /^(?:api|apis|api-|gateway|apigw|backend|graphql|gql|rest|rpc|grpc|ws|wss|auth|oauth|sso|svc|services|webhook|webhooks|mcp|ai|erp|crm|pay|payment|payments|billing|edge-api|data|core|app-api|mobile-api|mobileapi)\b|-api\.|-prod\.|^prod-/i;
+
+    // 1. Identify primary page host/apex from HAR pages[] or earliest document entry
+    let primaryHost = '';
+    let primaryOrigin = '';
+    const pages = Array.isArray(harData?.log?.pages) ? harData.log.pages : [];
+    for (const pg of pages) {
+      const candidate = pg?.title || pg?.id || '';
+      if (typeof candidate === 'string' && candidate.startsWith('http')) {
+        try {
+          const u = new URL(candidate);
+          primaryHost = SubdomainScanner.canonicalize(u.hostname);
+          primaryOrigin = u.origin;
+          break;
+        } catch { }
+      }
+    }
+
+    const hostFrequency = new Map();
+    const discoveredSubdomainsSet = new Set();
+    const backendDomainsSet = new Set();
+    const endpointRecords = new Map(); // key = `${host}|${method}|${routePath}`
+    const observedResponseSchemas = new Map(); // entityName -> sample JSON object
+    const detectedAuthModes = new Set();
+    const serverHeadersObserved = new Set();
+    let totalEntriesScanned = entries.length;
+    let filteredStaticCount = 0;
+
+    for (const entry of entries) {
+      const req = entry?.request;
+      const res = entry?.response;
+      if (!req || !req.url || typeof req.url !== 'string') continue;
+      if (!req.url.startsWith('http://') && !req.url.startsWith('https://')) continue;
+
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(req.url);
+      } catch {
+        continue;
+      }
+
+      const rawHost = parsedUrl.hostname.toLowerCase();
+      const canonicalHost = SubdomainScanner.canonicalize(rawHost) || rawHost;
+      if (ignoredTrackerDomains.some((d) => rawHost === d || rawHost.endsWith('.' + d))) {
+        filteredStaticCount++;
+        continue;
+      }
+
+      const pathname = parsedUrl.pathname || '/';
+      const method = String(req.method || 'GET').toUpperCase();
+      if (method === 'OPTIONS') continue; // CORS preflight noise
+
+      const resourceType = String(entry._resourceType || '').toLowerCase();
+      const resContentType = String(
+        res?.content?.mimeType ||
+        (res?.headers || []).find((h) => String(h?.name || '').toLowerCase() === 'content-type')?.value ||
+        ''
+      ).toLowerCase();
+      const reqContentType = String(
+        req?.postData?.mimeType ||
+        (req?.headers || []).find((h) => String(h?.name || '').toLowerCase() === 'content-type')?.value ||
+        ''
+      ).toLowerCase();
+
+      if (!primaryHost && (resourceType === 'document' || resContentType.includes('text/html'))) {
+        primaryHost = canonicalHost;
+        primaryOrigin = parsedUrl.origin;
+      }
+
+      const isStaticFile = staticAssetExtRegex.test(pathname) ||
+        ['image', 'font', 'stylesheet', 'media', 'script', 'manifest', 'ping'].includes(resourceType) ||
+        resContentType.startsWith('image/') ||
+        resContentType.startsWith('font/') ||
+        resContentType.includes('text/css') ||
+        resContentType.includes('javascript');
+
+      if (isStaticFile) {
+        filteredStaticCount++;
+        continue;
+      }
+
+      const isJsonOrStructured = resContentType.includes('json') ||
+        resContentType.includes('graphql') ||
+        resContentType.includes('protobuf') ||
+        resContentType.includes('xml') ||
+        reqContentType.includes('json') ||
+        reqContentType.includes('graphql') ||
+        reqContentType.includes('x-www-form-urlencoded') ||
+        reqContentType.includes('multipart/form-data');
+
+      const isXhrOrFetch = resourceType === 'xhr' || resourceType === 'fetch' || resourceType === 'websocket';
+      const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+      const hasApiPath = apiPathPattern.test(pathname);
+      const hasApiHost = apiHostPattern.test(rawHost);
+
+      // Keep genuine API calls (XHR/fetch, JSON/GraphQL/RPC, mutations, API path, or dedicated API host)
+      const isApiCall = isXhrOrFetch || isJsonOrStructured || isMutation || hasApiPath || hasApiHost;
+      if (!isApiCall) {
+        filteredStaticCount++;
+        continue;
+      }
+
+      hostFrequency.set(canonicalHost, (hostFrequency.get(canonicalHost) || 0) + 1);
+      discoveredSubdomainsSet.add(canonicalHost);
+      backendDomainsSet.add(parsedUrl.origin);
+
+      // Detect auth schemes safely (NEVER store credential values)
+      for (const h of (req.headers || [])) {
+        const hName = String(h?.name || '').toLowerCase();
+        const hVal = String(h?.value || '');
+        if (hName === 'authorization') {
+          if (/^bearer\s+/i.test(hVal)) detectedAuthModes.add('Bearer Token (JWT/OAuth)');
+          else if (/^basic\s+/i.test(hVal)) detectedAuthModes.add('HTTP Basic Auth');
+          else detectedAuthModes.add('Authorization Header');
+        } else if (hName === 'x-api-key' || hName === 'api-key' || hName === 'apikey') {
+          detectedAuthModes.add('API Key Header');
+        } else if (hName === 'cookie' && hVal.length > 0) {
+          detectedAuthModes.add('Session Cookie');
+        }
+      }
+
+      // Observe server/runtime headers for tech stack hints
+      for (const h of (res?.headers || [])) {
+        const hName = String(h?.name || '').toLowerCase();
+        const hVal = String(h?.value || '').trim();
+        if ((hName === 'server' || hName === 'x-powered-by') && hVal) {
+          serverHeadersObserved.add(`${hName}: ${hVal}`);
+        }
+      }
+
+      let routePath = ApiSpecSynthesizer.canonicalizeHarPath(pathname);
+      let gqlOperation = null;
+
+      // Unpack GraphQL operation names from POST payload so each query/mutation is individually mapped
+      if (method === 'POST' && req?.postData?.text && (routePath.toLowerCase().includes('graphql') || reqContentType.includes('graphql') || req.postData.text.includes('"query"'))) {
+        try {
+          const parsedBody = JSON.parse(req.postData.text);
+          const firstOp = Array.isArray(parsedBody) ? parsedBody[0] : parsedBody;
+          if (firstOp?.operationName && typeof firstOp.operationName === 'string') {
+            gqlOperation = firstOp.operationName.replace(/[^a-zA-Z0-9_\-]/g, '');
+          } else if (typeof firstOp?.query === 'string') {
+            const qm = firstOp.query.match(/(?:query|mutation|subscription)\s+([a-zA-Z0-9_]+)/);
+            if (qm) gqlOperation = qm[1];
+          }
+          if (gqlOperation) {
+            routePath = `${routePath}/${gqlOperation}`;
+          }
+        } catch { }
+      }
+
+      const key = `${canonicalHost}|${method}|${routePath}`;
+      const queryParams = new Set();
+      for (const qp of (req.queryString || [])) {
+        if (qp?.name) queryParams.add(String(qp.name));
+      }
+      for (const qk of parsedUrl.searchParams.keys()) {
+        queryParams.add(qk);
+      }
+
+      const statusCode = String(res?.status || 200);
+      if (!endpointRecords.has(key)) {
+        endpointRecords.set(key, {
+          host: canonicalHost,
+          origin: parsedUrl.origin,
+          method,
+          path: routePath,
+          queryParams,
+          statuses: new Set([statusCode]),
+          callCount: 1,
+          gqlOperation,
+          reqContentType: reqContentType || null,
+          resContentType: resContentType || null
+        });
+      } else {
+        const rec = endpointRecords.get(key);
+        rec.callCount++;
+        rec.statuses.add(statusCode);
+        for (const q of queryParams) rec.queryParams.add(q);
+      }
+
+      // Extract real JSON response entity schemas (strictly from observed JSON response bodies)
+      if (res?.content?.text && resContentType.includes('json') && res.content.text.length < 500000) {
+        try {
+          const parsedRes = JSON.parse(res.content.text);
+          let sampleObj = null;
+          let entityHint = '';
+          if (Array.isArray(parsedRes) && parsedRes.length > 0 && typeof parsedRes[0] === 'object' && parsedRes[0] !== null) {
+            sampleObj = parsedRes[0];
+          } else if (parsedRes && typeof parsedRes === 'object') {
+            const arrKey = Object.keys(parsedRes).find((k) => Array.isArray(parsedRes[k]) && parsedRes[k].length > 0 && typeof parsedRes[k][0] === 'object' && parsedRes[k][0] !== null);
+            if (arrKey) {
+              sampleObj = parsedRes[arrKey][0];
+              entityHint = arrKey;
+            } else if (Object.keys(parsedRes).length >= 2 && Object.keys(parsedRes).length <= 40) {
+              sampleObj = parsedRes;
+            }
+          }
+          if (sampleObj && Object.keys(sampleObj).length >= 2) {
+            if (!entityHint) {
+              const segs = routePath.split('/').filter((s) => s && !s.startsWith('{') && !/^(?:api|v\d+|rest|graphql|rpc)$/i.test(s));
+              entityHint = segs[segs.length - 1] || '';
+            }
+            const cleanEnt = ApiSpecSynthesizer.sanitizeIdentifier(entityHint, '');
+            if (cleanEnt && cleanEnt.length >= 2 && !observedResponseSchemas.has(cleanEnt) && observedResponseSchemas.size < 40) {
+              observedResponseSchemas.set(cleanEnt, sampleObj);
+            }
+          }
+        } catch { }
+      }
+    }
+
+    if (!primaryHost && hostFrequency.size > 0) {
+      primaryHost = Array.from(hostFrequency.entries()).sort((a, b) => b[1] - a[1])[0][0];
+      primaryOrigin = `https://${primaryHost}`;
+    }
+
+    const apexDomain = primaryHost ? SubdomainScanner.getApexDomain(primaryHost) : '';
+    const sortedSubdomains = Array.from(discoveredSubdomainsSet).sort((a, b) =>
+      a === primaryHost ? -1 : b === primaryHost ? 1 : a.localeCompare(b)
+    );
+
+    // Build OpenAPI 3.0 paths (disambiguating identical paths across different subdomains with //sub/path)
+    const paths = {};
+    const pathOwners = new Map(); // path -> host
+
+    const sortedRecs = Array.from(endpointRecords.values()).sort((a, b) => {
+      const hCmp = a.host.localeCompare(b.host);
+      if (hCmp !== 0) return hCmp;
+      return a.path.localeCompare(b.path);
+    });
+
+    for (const rec of sortedRecs) {
+      let specPath = rec.path;
+      if (pathOwners.has(specPath) && pathOwners.get(specPath) !== rec.host) {
+        specPath = `//${rec.host}${rec.path}`;
+      } else {
+        pathOwners.set(specPath, rec.host);
+      }
+
+      if (!paths[specPath]) paths[specPath] = {};
+      const methodKey = rec.method.toLowerCase();
+      const segs = rec.path.split('/').filter(Boolean);
+      let tag = 'General';
+      if (rec.gqlOperation) {
+        tag = 'GraphQL';
+      } else if (segs.length > 0) {
+        tag = (segs[0].toLowerCase() === 'api' || /^v\d+$/i.test(segs[0])) && segs[1]
+          ? ApiSpecSynthesizer.capitalize(segs[1].replace(/[-_]+/g, ' '))
+          : ApiSpecSynthesizer.capitalize(segs[0].replace(/[-_]+/g, ' '));
+      }
+
+      const parameters = [];
+      const pathParams = rec.path.match(/\{([a-zA-Z0-9_]+)\}/g) || [];
+      for (const pp of pathParams) {
+        parameters.push({
+          name: pp.slice(1, -1),
+          in: 'path',
+          required: true,
+          schema: { type: 'string' }
+        });
+      }
+      for (const qp of Array.from(rec.queryParams).slice(0, 15)) {
+        parameters.push({
+          name: qp,
+          in: 'query',
+          required: false,
+          schema: { type: 'string' }
+        });
+      }
+
+      const responses = {};
+      for (const st of rec.statuses) {
+        responses[st] = { description: `Observed HTTP ${st} response (${rec.callCount}x in HAR capture)` };
+      }
+
+      paths[specPath][methodKey] = {
+        tags: [tag],
+        summary: `${rec.method} ${rec.path}${rec.gqlOperation ? ` (${rec.gqlOperation})` : ''}`,
+        description: `Live API endpoint captured from HAR traffic on ${rec.host} (${rec.callCount} call${rec.callCount > 1 ? 's' : ''})`,
+        'x-subdomain': rec.host,
+        'x-origin': rec.origin,
+        'x-crawl-tier': 'normal',
+        'x-lazy-loaded': false,
+        'x-discovery-scope': 'HAR Live Traffic Capture',
+        'x-route-type': 'API',
+        'x-is-ui-route': false,
+        ...(parameters.length > 0 ? { parameters } : {}),
+        responses
+      };
+    }
+
+    // Build authentic OpenAPI schemas from observed JSON responses
+    const schemas = {};
+    for (const [entName, sampleObj] of observedResponseSchemas.entries()) {
+      const properties = {};
+      for (const [propKey, propVal] of Object.entries(sampleObj).slice(0, 30)) {
+        properties[propKey] = ApiSpecSynthesizer.inferOpenApiType(propVal);
+      }
+      schemas[ApiSpecSynthesizer.capitalize(entName)] = {
+        type: 'object',
+        properties
+      };
+    }
+
+    const cleanTitle = primaryHost || sourceFileName.replace(/\.har$/i, '') || 'HAR Traffic Capture';
+    const openApiSpec = {
+      openapi: '3.0.3',
+      info: {
+        title: `${cleanTitle} (HAR Traffic Capture)`,
+        version: '1.0.0',
+        description: `Authentic API surface reverse-engineered locally from HAR archive (${endpointRecords.size} unique operations across ${sortedSubdomains.length} hosts from ${totalEntriesScanned} captured HTTP entries).`
+      },
+      servers: sortedSubdomains.map((sub) => ({
+        url: `https://${sub}`,
+        description: sub === primaryHost ? `Primary Captured Origin (${sub})` : `Captured API Subdomain (${sub})`
+      })),
+      'x-subdomains': sortedSubdomains,
+      paths,
+      components: { schemas }
+    };
+
+    const sqlSchema = Object.keys(schemas).length > 0
+      ? ApiSpecSynthesizer.synthesizeSqlFromOpenApi(openApiSpec)
+      : '';
+
+    const statusMap = {};
+    for (const s of sortedSubdomains) statusMap[s] = 'live';
+
+    return {
+      projectName: cleanTitle,
+      targetUrl: primaryOrigin || (primaryHost ? `https://${primaryHost}` : ''),
+      openApiSpec,
+      sqlSchema,
+      totalEndpoints: endpointRecords.size,
+      totalEntriesScanned,
+      filteredStaticCount,
+      subdomains: sortedSubdomains,
+      liveSubdomains: sortedSubdomains,
+      historicalSubdomains: [],
+      subdomainStatusMap: statusMap,
+      subdomainCounts: {
+        total: sortedSubdomains.length,
+        live: sortedSubdomains.length,
+        historical: 0
+      },
+      backendDomains: Array.from(backendDomainsSet).sort(),
+      authModes: Array.from(detectedAuthModes),
+      serverHeaders: Array.from(serverHeadersObserved),
+      apexDomain
+    };
+  }
 }
 
 module.exports = ApiSpecSynthesizer;

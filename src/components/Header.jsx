@@ -279,15 +279,28 @@ export default function Header({
                   );
                 })()}
                 {analysisData.crawlerTelemetry ? (
+                  (() => {
+                    const actualEpsCount = Math.max(
+                      analysisData.code?.endpoints?.length || 0,
+                      analysisData.endpoints?.length || 0
+                    );
+                    const deepCount = Math.max(
+                      actualEpsCount,
+                      analysisData.crawlerTelemetry.deepCrawlCount || 0,
+                      analysisData.crawlerTelemetry.totalEndpointsCount || 0
+                    );
+                    const rawNormalCount = analysisData.crawlerTelemetry.normalCrawlCount ?? analysisData.code?.endpoints?.filter(e => !e.isLazyLoaded).length ?? 0;
+                    const normalCount = deepCount > 0 ? Math.min(rawNormalCount, deepCount) : rawNormalCount;
+                    return (
                   <>
                     <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0" title="Normal Crawl: Baseline API endpoints discovered in entry bundles">
                       <CheckCircle2 className="h-3.5 w-3.5 text-cyan-500 shrink-0" />
-                      <span>Normal: <strong className="text-cyan-700 dark:text-cyan-400 font-mono">{analysisData.crawlerTelemetry.normalCrawlCount ?? analysisData.code?.endpoints?.filter(e => !e.isLazyLoaded).length ?? 0}</strong></span>
+                      <span>Normal: <strong className="text-cyan-700 dark:text-cyan-400 font-mono">{normalCount}</strong></span>
                     </span>
                     <span className="h-3 w-px bg-border hidden sm:block shrink-0" />
                     <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0" title="Deep Crawl: Total API endpoints discovered across all code-split chunks">
                       <Sparkles className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                      <span>Deep: <strong className="text-emerald-700 dark:text-emerald-400 font-mono">{analysisData.crawlerTelemetry.deepCrawlCount ?? analysisData.code?.endpoints?.length ?? 0}</strong> endpoints</span>
+                      <span>Deep: <strong className="text-emerald-700 dark:text-emerald-400 font-mono">{deepCount}</strong> endpoints</span>
                     </span>
                     {(analysisData.techStack?.frontend?.framework || analysisData.crawlerTelemetry?.techStack?.frontend?.framework) && (
                       <>
@@ -328,6 +341,8 @@ export default function Header({
                       );
                     })()}
                   </>
+                    );
+                  })()
                 ) : (
                   <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0">
                     <Code2 className="h-3.5 w-3.5 text-rose-500 shrink-0" />
