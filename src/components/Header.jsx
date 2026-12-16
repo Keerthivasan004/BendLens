@@ -416,8 +416,10 @@ export default function Header({
                     legalDocs?.termsOfService ||
                     legalDocs?.termsOfUse ||
                     legalDocs?.terms ||
+                    (Array.isArray(legalDocs?.policies) && legalDocs.policies.length > 0) ||
                     !isWeb
                   );
+                  const policiesCount = Array.isArray(legalDocs?.policies) ? legalDocs.policies.length : 0;
                   return (
                     <button
                       type="button"
@@ -430,10 +432,13 @@ export default function Header({
                         ? "border-emerald-500/30 hover:border-emerald-500/50 hover:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                         : "border-border hover:border-border-strong hover:bg-surface-raised text-muted hover:text-foreground"
                         }`}
-                      title={hasAny ? "View Privacy Policy and Terms of Use / Service documents in fullscreen" : "Audit Legal Documents: No Privacy Policy or Terms detected on origin"}
+                      title={hasAny ? "View Privacy Policy, Terms of Use / Service, and Organizational Policies in fullscreen" : "Audit Legal Documents: No Privacy Policy, Terms, or Policies detected on origin"}
                     >
                       <Scale className={`h-3.5 w-3.5 ${hasAny ? "text-emerald-500 dark:text-emerald-400" : "text-muted"}`} />
                       <span>Privacy & Terms</span>
+                      {policiesCount > 0 && (
+                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/30 text-amber-400 font-mono">+{policiesCount} Policies</span>
+                      )}
                       {!hasAny && (
                         <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/10 border border-amber-500/20 text-amber-500 font-mono">None</span>
                       )}

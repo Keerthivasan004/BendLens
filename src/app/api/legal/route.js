@@ -12,6 +12,18 @@ export const maxDuration = 60;
 export async function GET(request) {
   try {
     const { searchParams } = new URL(request.url);
+    const docUrl = searchParams.get('docUrl');
+    const docTitle = searchParams.get('title') || 'Policy Document';
+    if (docUrl) {
+      const policyDoc = await UniversalApiCrawler.extractSinglePolicyDocument(docUrl, docTitle);
+      if (!policyDoc) {
+        return NextResponse.json({ success: false, error: 'Failed to extract policy document from URL' }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, policyDocument: policyDoc }, {
+        headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
+      });
+    }
+
     const targetUrl = searchParams.get('url');
 
     if (!targetUrl) {

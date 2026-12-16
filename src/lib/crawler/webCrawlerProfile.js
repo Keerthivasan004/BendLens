@@ -28,7 +28,7 @@ const webCrawlerProfile = {
   dnsLookupConcurrency: 200,
   candidateTimeout: 750,
   subdomainValidationTimeout: 25000,
-  subdomainCandidateLimit: 30000,
+  subdomainCandidateLimit: 40000,
   activeDnsPrefixes: 950,
 
   // Passive reconnaissance timeouts (concurrent parallel execution — full mega-domain CT & SubdomainCenter budgets)
@@ -39,6 +39,8 @@ const webCrawlerProfile = {
   crtShTimeout: 16000,
   hackerTargetTimeout: 3000,
   rapidDnsTimeout: 6500,
+  chaosTimeout: 8000,
+  urlScanTimeout: 6500,
 
   // Stage budget calculators (ensures parity while finishing safely under 35s total, well within Vercel's 60s maxDuration)
   canRunPhase2: (elapsed) => elapsed < 38000,

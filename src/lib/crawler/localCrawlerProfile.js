@@ -25,7 +25,7 @@ const localCrawlerProfile = {
   dnsLookupConcurrency: 120,
   candidateTimeout: 900,
   subdomainValidationTimeout: 30000,
-  subdomainCandidateLimit: 30000,
+  subdomainCandidateLimit: 40000,
   activeDnsPrefixes: 950,
 
   // Passive reconnaissance timeouts (concurrent parallel execution — full mega-domain CT & SubdomainCenter budgets)
@@ -36,6 +36,8 @@ const localCrawlerProfile = {
   crtShTimeout: 20000,
   hackerTargetTimeout: 3500,
   rapidDnsTimeout: 8000,
+  chaosTimeout: 10000,
+  urlScanTimeout: 8000,
 
   // Stage budget calculators
   canRunPhase2: (elapsed) => elapsed < 70000,

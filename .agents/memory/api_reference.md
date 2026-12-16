@@ -270,8 +270,10 @@ Applies a downloaded release or synchronizes local workspace versions.
 ---
 
 ## 16. GET / POST `/api/legal`
-Discovers and extracts authentic Privacy Policy and Terms of Service legal documents from any target URL.
-- **Query Parameter (GET)**: `?url=https://target.com`
+Discovers and extracts authentic Privacy Policy, Terms of Service, and Multi-Policy Hub documents (`policies[]`) from any target URL, plus on-demand extraction for individual policy HTML or PDF files.
+- **Query Parameters (GET)**:
+  - `?url=https://target.com`: Full legal & policy hub discovery (`privacyPolicy`, `termsOfService`, `policies`, `policiesCount`, `policyHubUrls`).
+  - `?docUrl=https://target.com/policies/foo.pdf&title=...`: On-demand extraction of an individual policy HTML or PDF document (pure Node.js `zlib` FlateDecode PDF text extraction).
 - **Request Body (POST)**:
   ```json
   {

@@ -6,16 +6,84 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const zlib = require('zlib');
 const { getCrawlerProfile } = require('./crawler/index.js');
 
 const isServerlessEnv = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
-// Multi-resolver non-blocking c-ares pool (round-robin across independent resolvers to prevent single-server UDP drops)
-const resolverPool = [
-  ['8.8.8.8', '8.8.4.4'],
-  ['1.1.1.1', '1.0.0.1'],
-  ['8.8.4.4', '9.9.9.9'],
-  ['1.0.0.1', '8.8.8.8']
+// Cached ProjectDiscovery Chaos public index (6-hour in-memory TTL, zero dependencies)
+const chaosIndexState = {
+  entries: null,
+  fetchedAt: 0,
+  inFlight: null
+};
+const CHAOS_INDEX_TTL_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Pure-Node ZIP Central Directory reader (handles streaming/Go archive/zip data descriptors where local sizes are 0)
+ */
+function extractTxtFilesFromZipBuffer(buf, preferredFilename = '') {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return [];
+  let eocdOffset = -1;
+  const searchFloor = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= searchFloor; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return [];
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset >= buf.length) return [];
+
+  const entries = [];
+  let ptr = cdOffset;
+  for (let e = 0; e < totalEntries && ptr + 46 <= buf.length; e++) {
+    if (buf.readUInt32LE(ptr) !== 0x02014b50) break;
+    const compMethod = buf.readUInt16LE(ptr + 10);
+    const compSize = buf.readUInt32LE(ptr + 20);
+    const fnameLen = buf.readUInt16LE(ptr + 28);
+    const extraLen = buf.readUInt16LE(ptr + 30);
+    const commentLen = buf.readUInt16LE(ptr + 32);
+    const localHdrOffset = buf.readUInt32LE(ptr + 42);
+    const fname = buf.subarray(ptr + 46, ptr + 46 + fnameLen).toString('utf8');
+    ptr += 46 + fnameLen + extraLen + commentLen;
+    if (fname.toLowerCase().endsWith('.txt') && compSize > 0 && compSize < 30 * 1024 * 1024) {
+      entries.push({ fname, compMethod, compSize, localHdrOffset });
+    }
+  }
+
+  const prefLower = preferredFilename ? preferredFilename.toLowerCase() : '';
+  const exactMatches = prefLower ? entries.filter((x) => path.basename(x.fname).toLowerCase() === prefLower) : [];
+  const targets = exactMatches.length > 0 ? exactMatches : entries;
+
+  const outputs = [];
+  for (const entry of targets) {
+    try {
+      if (entry.localHdrOffset + 30 > buf.length) continue;
+      if (buf.readUInt32LE(entry.localHdrOffset) !== 0x04034b50) continue;
+      const lFnameLen = buf.readUInt16LE(entry.localHdrOffset + 26);
+      const lExtraLen = buf.readUInt16LE(entry.localHdrOffset + 28);
+      const dataStart = entry.localHdrOffset + 30 + lFnameLen + lExtraLen;
+      if (dataStart + entry.compSize > buf.length) continue;
+      const compData = buf.subarray(dataStart, dataStart + entry.compSize);
+      let raw = null;
+      if (entry.compMethod === 0) raw = compData;
+      else if (entry.compMethod === 8) raw = zlib.inflateRawSync(compData);
+      if (raw) outputs.push(raw.toString('utf8'));
+    } catch (_err) { }
+  }
+  return outputs;
+}
+
+// Multi-resolver non-blocking c-ares pool (dynamically populated from fastest healthy resolvers in detectDnsTransport)
+const CANDIDATE_DNS_SERVERS = ['1.1.1.1', '8.8.8.8', '208.67.222.222', '1.0.0.1', '8.8.4.4', '9.9.9.9'];
+let activeResolverPool = [
+  ['1.1.1.1'],
+  ['8.8.8.8'],
+  ['208.67.222.222']
 ].map((servers) => {
   const r = new dns.Resolver();
   try { r.setServers(servers); } catch (_err) { }
@@ -23,10 +91,12 @@ const resolverPool = [
 });
 let resolverPoolIdx = 0;
 function getNextResolver(offset = 0) {
-  const idx = (resolverPoolIdx++ + offset) % resolverPool.length;
-  return resolverPool[idx];
+  const pool = activeResolverPool.length > 0 ? activeResolverPool : [];
+  if (pool.length === 0) return new dns.Resolver();
+  const idx = (resolverPoolIdx++ + offset) % pool.length;
+  return pool[idx];
 }
-const sharedResolver = resolverPool[0];
+let sharedResolver = activeResolverPool[0];
 
 // Persistent HTTP keep-alive agent for ultra-fast DNS-over-HTTPS (DoH over port 443)
 // Eliminates UDP port-53 firewall/ISP blocking and packet-drop stalls across all networks worldwide.
@@ -608,16 +678,21 @@ class SubdomainScanner {
         ? [[2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12, 13], [14, 15], [16, 17], [18, 19], [20, 21], [22, 23], [24, 25], [26, 27], [28, 29], [30]]
         : [[2, 3, 4], [5, 6, 7], [8, 9, 10], [11, 12, 13], [14, 15, 16], [17, 18, 19], [20, 21, 22], [23, 24, 25], [26, 27, 28], [29, 30]])
       : [[2]];
+    let consecutiveEmptyBatches = 0;
     for (const batch of candidateBatches) {
       if (discovered.size >= 500) {
-        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 18000 : 30000);
+        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 14000 : 20000);
       }
-      if (effectiveBudget - (Date.now() - startTime) < 1500) break;
+      if (effectiveBudget - (Date.now() - startTime) < 1200) break;
       const beforeSize = discovered.size;
       const pageResults = await Promise.allSettled(batch.map(fetchPage));
+      let batchRateLimited = false;
       for (const res of pageResults) {
         if (res.status === 'fulfilled' && res.value) {
-          if (res.value.rateLimited) sawRateLimit = true;
+          if (res.value.rateLimited) {
+            sawRateLimit = true;
+            batchRateLimited = true;
+          }
           if (Array.isArray(res.value.items)) {
             for (const item of res.value.items) {
               if (item) {
@@ -630,12 +705,133 @@ class SubdomainScanner {
           }
         }
       }
-      // Stop immediately when pagination stops yielding any new unique subdomains
-      if (discovered.size === beforeSize) break;
+      // Tolerate transient 503/429 busy-queue batches instead of aborting early
+      if (discovered.size === beforeSize) {
+        consecutiveEmptyBatches++;
+        if (consecutiveEmptyBatches >= (batchRateLimited ? 4 : 2)) break;
+      } else {
+        consecutiveEmptyBatches = 0;
+      }
       await new Promise(r => setTimeout(r, sawRateLimit ? 350 : 120));
     }
 
     return Array.from(discovered);
+  }
+
+  /**
+   * ProjectDiscovery Chaos Public Subdomain Index (keyless, dynamically matched by apexDomain)
+   * Streams compressed domain lists for 760+ verified enterprise infrastructures in <1s.
+   */
+  static async getChaosIndex(timeoutMs = 5000) {
+    const now = Date.now();
+    if (chaosIndexState.entries && (now - chaosIndexState.fetchedAt) < CHAOS_INDEX_TTL_MS) {
+      return chaosIndexState.entries;
+    }
+    if (chaosIndexState.inFlight) return chaosIndexState.inFlight;
+
+    chaosIndexState.inFlight = (async () => {
+      try {
+        const res = await fetch('https://chaos-data.projectdiscovery.io/index.json', {
+          headers: { 'User-Agent': 'Mozilla/5.0 BendLens/1.0', 'Accept': 'application/json' },
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!res.ok) return chaosIndexState.entries || [];
+        const data = await res.json();
+        if (Array.isArray(data)) {
+          chaosIndexState.entries = data;
+          chaosIndexState.fetchedAt = Date.now();
+          return data;
+        }
+      } catch (_err) { }
+      return chaosIndexState.entries || [];
+    })();
+
+    try {
+      return await chaosIndexState.inFlight;
+    } finally {
+      chaosIndexState.inFlight = null;
+    }
+  }
+
+  static async getChaosSubdomains(apexDomain, timeoutMs = 10000) {
+    if (!apexDomain) return [];
+    const startTime = Date.now();
+    try {
+      const entries = await this.getChaosIndex(Math.min(4500, timeoutMs));
+      if (!Array.isArray(entries) || entries.length === 0) return [];
+
+      const apexLower = apexDomain.toLowerCase();
+      const firstLabel = apexLower.split('.')[0];
+      const stemNorm = firstLabel.replace(/[^a-z0-9]/g, '');
+
+      const scored = [];
+      for (const entry of entries) {
+        if (!entry || !entry.URL || !(Number(entry.count) > 0)) continue;
+        let score = 0;
+        if (entry.program_url && typeof entry.program_url === 'string') {
+          try {
+            const pu = new URL(entry.program_url);
+            const pHost = pu.hostname.toLowerCase().replace(/^www\./, '');
+            if (pHost === apexLower || pHost.endsWith('.' + apexLower)) {
+              score = Math.max(score, 100);
+            }
+            const pathSlug = pu.pathname.split('/').filter(Boolean).pop()?.toLowerCase() || '';
+            const slugNorm = pathSlug.replace(/[^a-z0-9]/g, '');
+            if (pathSlug === firstLabel || (stemNorm.length >= 3 && slugNorm === stemNorm)) {
+              score = Math.max(score, 90);
+            }
+          } catch (_e) { }
+        }
+        const zipSlug = String(entry.URL).split('/').pop().replace(/\.zip$/i, '').toLowerCase();
+        const zipNorm = zipSlug.replace(/[^a-z0-9]/g, '');
+        if (zipSlug === apexLower || zipSlug === firstLabel || (stemNorm.length >= 3 && zipNorm === stemNorm)) {
+          score = Math.max(score, 85);
+        }
+        const nameNorm = String(entry.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (stemNorm.length >= 4 && nameNorm === stemNorm) {
+          score = Math.max(score, 75);
+        }
+        if (score >= 75) {
+          scored.push({ entry, score });
+        }
+      }
+
+      if (scored.length === 0) return [];
+      scored.sort((a, b) => b.score - a.score || (Number(b.entry.count) - Number(a.entry.count)));
+
+      const discovered = new Set();
+      const topUrls = Array.from(new Set(scored.slice(0, 2).map((s) => s.entry.URL)));
+
+      for (const zipUrl of topUrls) {
+        const rem = timeoutMs - (Date.now() - startTime);
+        if (rem < 1500) break;
+        const zRes = await fetch(zipUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0 BendLens/1.0' },
+          signal: AbortSignal.timeout(rem)
+        });
+        if (!zRes.ok) continue;
+        const contentLen = Number(zRes.headers.get('content-length') || 0);
+        if (contentLen > 25 * 1024 * 1024) continue;
+        const buf = Buffer.from(await zRes.arrayBuffer());
+        if (buf.length > 25 * 1024 * 1024) continue;
+        const texts = extractTxtFilesFromZipBuffer(buf, `${apexLower}.txt`);
+        for (const text of texts) {
+          const lines = text.split(/\r?\n/);
+          for (const line of lines) {
+            if (!line) continue;
+            const clean = this.canonicalize(line);
+            if (clean && (clean === apexLower || clean.endsWith('.' + apexLower))) {
+              discovered.add(clean);
+            }
+          }
+        }
+        if (discovered.size >= 100) break;
+      }
+
+      return Array.from(discovered);
+    } catch (_err) {
+      return [];
+    }
   }
 
   /**
@@ -797,28 +993,31 @@ class SubdomainScanner {
       }
     });
 
-    // Primary: query with wildcard %.<apexDomain> (fast PostgreSQL index scan) within bounded overall budget
-    const primaryTimeout = Math.min(timeoutMs, 18000);
+    // Primary: query wildcard %.<apexDomain> within half the budget so mega-domains can fall back to exclude=expired
+    const primaryTimeout = Math.min(Math.floor(timeoutMs * 0.5), 9500);
     let res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`, primaryTimeout);
     if (res.data && res.data.length > 0) return res.data;
 
-    // Resilient retries with stepped backoff for transient 502/503/429/504 status from crt.sh if budget remains
-    for (const backoffMs of [700, 1400]) {
-      const remAfterPrimary = timeoutMs - (Date.now() - startTime);
-      if ([502, 503, 429, 504].includes(res.status) && remAfterPrimary > 3000) {
-        await new Promise(r => setTimeout(r, backoffMs));
-        const retryTimeout = Math.max(2000, timeoutMs - (Date.now() - startTime));
-        res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}`, retryTimeout);
-        if (res.data && res.data.length > 0) return res.data;
-      } else {
-        break;
-      }
+    // Fallback 1: query unexpired certificates (&exclude=expired), avoiding full-table Postgres timeouts on mega-domains
+    const remAfterPrimary = timeoutMs - (Date.now() - startTime);
+    if (remAfterPrimary >= 2500) {
+      const exclRes = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}&exclude=expired`, Math.min(remAfterPrimary, 9000));
+      if (exclRes.data && exclRes.data.length > 0) return exclRes.data;
     }
 
-    // Fallback: query bare <apexDomain> within remaining budget
+    // Resilient retry for transient 502/503/429/504 status from crt.sh if budget remains
+    const remAfterExcl = timeoutMs - (Date.now() - startTime);
+    if ([502, 503, 429, 504].includes(res.status) && remAfterExcl > 2500) {
+      await new Promise(r => setTimeout(r, 700));
+      const retryTimeout = Math.max(2000, timeoutMs - (Date.now() - startTime));
+      res = await fetchQuery(`%25.${encodeURIComponent(apexDomain)}&exclude=expired`, retryTimeout);
+      if (res.data && res.data.length > 0) return res.data;
+    }
+
+    // Fallback 2: query bare <apexDomain> within remaining budget
     const remForFallback = timeoutMs - (Date.now() - startTime);
     if (remForFallback < 1500) return [];
-    const fallback = await fetchQuery(encodeURIComponent(apexDomain), remForFallback);
+    const fallback = await fetchQuery(`${encodeURIComponent(apexDomain)}&exclude=expired`, remForFallback);
     return fallback.data || [];
   }
 
@@ -1082,30 +1281,59 @@ class SubdomainScanner {
     }
 
     dnsTransportState.inFlight = (async () => {
-      const probeUdp = new Promise((resolve) => {
+      // Probe candidate recursive resolvers in parallel so dead/firewalled IPs (e.g. 8.8.4.4, 9.9.9.9, 1.0.0.1)
+      // never enter the pool and burn 900ms-2000ms timeouts per query
+      const probeSingleIp = (ip) => new Promise((resolve) => {
         let done = false;
+        const t0 = Date.now();
+        const r = new dns.Resolver();
+        try { r.setServers([ip]); } catch (_e) { return resolve(null); }
         const timer = setTimeout(() => {
-          if (!done) { done = true; resolve(false); }
-        }, 350);
+          if (!done) { done = true; resolve(null); }
+        }, 450);
         try {
-          resolverPool[0].resolve4('cloudflare.com', (err, addrs) => {
+          r.resolve4('cloudflare.com', (err, addrs) => {
             if (!done) {
               done = true;
               clearTimeout(timer);
-              resolve(!err && Array.isArray(addrs) && addrs.length > 0);
+              if (!err && Array.isArray(addrs) && addrs.length > 0) {
+                resolve({ ip, resolver: r, ms: Date.now() - t0 });
+              } else {
+                resolve(null);
+              }
             }
           });
         } catch (_e) {
-          if (!done) { done = true; clearTimeout(timer); resolve(false); }
+          if (!done) { done = true; clearTimeout(timer); resolve(null); }
         }
       });
 
+      const sysIps = [];
+      try {
+        for (const s of (dns.getServers() || [])) {
+          if (s && s !== '127.0.0.1' && s !== '::1' && !s.startsWith('::') && !CANDIDATE_DNS_SERVERS.includes(s)) {
+            sysIps.push(s);
+          }
+        }
+      } catch (_e) { }
+
+      const publicResults = await Promise.all(CANDIDATE_DNS_SERVERS.map(probeSingleIp));
+      let healthyEntries = publicResults.filter(Boolean);
+      if (healthyEntries.length < 2 && sysIps.length > 0) {
+        const sysResults = await Promise.all(sysIps.slice(0, 2).map(probeSingleIp));
+        healthyEntries = [...healthyEntries, ...sysResults.filter(Boolean)];
+      }
       const probeCfDoH = queryDoH('cloudflare.com', 'A', 1800, 'cloudflare')
         .then((r) => Boolean(r.ok && r.status === 0 && r.answers.length > 0))
         .catch(() => false);
 
-      const udpOk = await probeUdp;
-      if (udpOk) {
+      const healthyResolvers = healthyEntries
+        .sort((a, b) => a.ms - b.ms)
+        .map((x) => x.resolver);
+
+      if (healthyResolvers.length > 0) {
+        activeResolverPool = healthyResolvers;
+        sharedResolver = healthyResolvers[0];
         dnsTransportState.mode = 'udp';
         dnsTransportState.checkedAt = Date.now();
         return 'udp';
@@ -1301,7 +1529,6 @@ class SubdomainScanner {
       const res = await new Promise((resolve) => {
         let settled = false;
         let nxCount = 0;
-        let totalQueries = 3;
 
         const tierTimeout = Math.min(2000, Math.max(400, timeoutMs));
         const timer = setTimeout(() => {
@@ -1312,19 +1539,14 @@ class SubdomainScanner {
           }
         }, tierTimeout);
 
-        function checkNx(err) {
+        const recordErr = (err) => {
           if (err && (err.code === 'ENOTFOUND' || err.code === 'NODATA')) {
             nxCount++;
           }
-          totalQueries--;
-          if (totalQueries <= 0 && !settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolve({ isLive: false, isNxDomain: nxCount >= 2 });
-          }
-        }
+        };
 
-        // 1. Parallel c-ares A query
+        // Sequential 1-packet-first resolution (A -> CNAME -> AAAA) eliminates 3x NAT UDP congestion bursts;
+        // definitive ENOTFOUND on A means the host does not exist across any RRtype (RFC 8020).
         resolver.resolve4(host, (err, addrs) => {
           if (settled) return;
           if (!err && Array.isArray(addrs) && addrs.length > 0) {
@@ -1332,29 +1554,31 @@ class SubdomainScanner {
             clearTimeout(timer);
             return resolve({ isLive: true, isNxDomain: false });
           }
-          checkNx(err);
-        });
-
-        // 2. Parallel c-ares CNAME query
-        resolver.resolveCname(host, (err, cnames) => {
-          if (settled) return;
-          if (!err && Array.isArray(cnames) && cnames.length > 0) {
+          if (err && err.code === 'ENOTFOUND') {
             settled = true;
             clearTimeout(timer);
-            return resolve({ isLive: true, isNxDomain: false });
+            return resolve({ isLive: false, isNxDomain: true });
           }
-          checkNx(err);
-        });
-
-        // 3. Parallel c-ares AAAA (IPv6) query — 100% non-blocking UDP, zero libuv threadpool usage
-        resolver.resolve6(host, (err, addrs6) => {
-          if (settled) return;
-          if (!err && Array.isArray(addrs6) && addrs6.length > 0) {
-            settled = true;
-            clearTimeout(timer);
-            return resolve({ isLive: true, isNxDomain: false });
-          }
-          checkNx(err);
+          recordErr(err);
+          resolver.resolveCname(host, (err2, cnames) => {
+            if (settled) return;
+            if (!err2 && Array.isArray(cnames) && cnames.length > 0) {
+              settled = true;
+              clearTimeout(timer);
+              return resolve({ isLive: true, isNxDomain: false });
+            }
+            recordErr(err2);
+            resolver.resolve6(host, (err3, addrs6) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (!err3 && Array.isArray(addrs6) && addrs6.length > 0) {
+                return resolve({ isLive: true, isNxDomain: false });
+              }
+              recordErr(err3);
+              return resolve({ isLive: false, isNxDomain: nxCount >= 2 });
+            });
+          });
         });
       });
 
@@ -1449,15 +1673,15 @@ class SubdomainScanner {
       // SaaS, Enterprise, Commerce & Domain-Specific Subdomains
       'pay', 'payment', 'payments', 'billing', 'checkout', 'cart', 'order', 'orders', 'invoice', 'invoices', 'shop', 'store', 'pricing', 'subscribe', 'subscription',
       'crm', 'erp', 'hr', 'payroll', 'finance', 'sales', 'marketing', 'investors', 'ir', 'business', 'enterprise', 'corporate', 'corp', 'partner', 'partners', 'vendor', 'vendors', 'vendorportal', 'supplier', 'procurement', 'customer', 'customers', 'client', 'clients', 'b2b', 'b2c',
-      'support', 'help', 'helpdesk', 'status', 'statuspage', 'docs', 'kb', 'knowledgebase', 'faq', 'wiki', 'community', 'forum', 'blog', 'news', 'press', 'events', 'careers', 'jobs', 'about', 'contact', 'legal', 'terms', 'privacy', 'security', 'trust', 'bugbounty', 'audit', 'compliance', 'dpdp', 'dpdp-prod', 'dpdp-api', 'dpdp-dev', 'dpdp-stage',
-      'tpo', 'kp', 'mentor', 'student', 'verify', 'learning', 'learn', 'lab', 'labs', 'exams', 'examform', 'courses', 'course', 'elearn', 'academy', 'training', 'school', 'university', 'lms', 'classroom', 'scholar', 'rcas', 'gate',
+      'support', 'help', 'helpdesk', 'status', 'statuspage', 'docs', 'kb', 'knowledgebase', 'faq', 'wiki', 'community', 'forum', 'blog', 'news', 'press', 'events', 'careers', 'jobs', 'about', 'contact', 'legal', 'terms', 'privacy', 'security', 'trust', 'bugbounty', 'audit', 'compliance', 'dpdp',
+      'tpo', 'mentor', 'student', 'verify', 'learning', 'learn', 'lab', 'labs', 'exams', 'examform', 'courses', 'course', 'elearn', 'academy', 'training', 'school', 'university', 'lms', 'classroom', 'scholar', 'gate',
       'drive', 'sheets', 'slides', 'forms', 'sites', 'play', 'maps', 'translate', 'photos', 'calendar', 'contacts', 'keep', 'earth', 'fonts', 'wallet', 'ads', 'tagmanager', 'trends', 'groups', 'meet', 'office', 'teams', 'onedrive', 'outlook', 'live', 'xbox', 'bing', 'sharepoint', 'skype', 'dynamics', 'powerbi', 'powerapps', 'visualstudio', 'msdn', 'technet',
       'chrome', 'chromecast', 'android', 'shopping', 'travel', 'books', 'podcasts', 'fi', 'fiber', 'domains', 'waze', 'nest', 'fit', 'vr', 'ar', 'auto', 'tv', 'cast', 'gsuite', 'cloudsearch', 'hangouts', 'duo', 'jamboard',
       // Airline, Travel & Logistics Subdomains
-      'fly', 'fly1', 'fly2', 'fly3', 'fly4', 'fly5', 'fly6', 'booking', 'book', 'mybooking', 'mybookings', 'changebooking', 'checkin', 'checkin1', 'checkin2',
-      'baggage', 'baggagetracking', 'cargo', 'cargo1', 'cargo2', 'aircargo', 'freightops', 'skycargo', 'skywards', 'holidays', 'holiday', 'hotels', 'cars', 'dutyfree', 'catering', 'inflight', 'lounge', 'boarding',
-      'econfirm', 'skychain', 'eskycargo', 'loyaltyservices', 'loyalty', 'rewards', 'miles', 'etihadguest', 'flightstatus', 'radar', 'destinations', 'experience', 'flights', 'wifi',
-      'reservations', 'reservation', 'flight', 'flyek', 'etihad', 'crew', 'operations', 'ops', 'ground', 'groundhandling', 'dispatch', 'roster', 'crewportal', 'pilot', 'sim', 'safety', 'maintenance', 'mro', 'eng', 'passengers', 'pax', 'tariff', 'fares', 'gds', 'inventory', 'ticketing', 'eticket', 'pnr', 'travelagent', 'agency', 'trade',
+      'fly', 'booking', 'book', 'mybooking', 'mybookings', 'changebooking', 'checkin', 'checkin1', 'checkin2',
+      'baggage', 'baggagetracking', 'cargo', 'cargo1', 'cargo2', 'freightops', 'holidays', 'holiday', 'hotels', 'cars', 'dutyfree', 'catering', 'inflight', 'lounge', 'boarding',
+      'loyaltyservices', 'loyalty', 'rewards', 'miles', 'flightstatus', 'radar', 'destinations', 'experience', 'flights', 'wifi',
+      'reservations', 'reservation', 'flight', 'crew', 'operations', 'ops', 'ground', 'groundhandling', 'dispatch', 'roster', 'crewportal', 'pilot', 'sim', 'safety', 'maintenance', 'mro', 'eng', 'passengers', 'pax', 'tariff', 'fares', 'gds', 'inventory', 'ticketing', 'eticket', 'pnr', 'travelagent', 'agency', 'trade',
       // E-Commerce & Media Subdomains
       'sellercentral', 'advertising', 'music', 'prime', 'kdp', 'smile', 'alexa', 'kindle', 'author', 'affiliate', 'seller', 'affiliate-program', 'associates', 'fleet', 'freight', 'fresh', 'wholefoods', 'audible', 'vendorcentral',
       'cdn', 'cdn1', 'cdn2', 'cdn3', 'cdn4', 'static', 'static1', 'static2', 'media', 'media1', 'media2', 'assets', 'assets1', 'assets2', 'assets3', 'files', 'img', 'images', 'video', 'video1', 'download', 'downloads', 'release', 'releases', 's1', 's2', 's3', 's4', 's5', 'storage', 'feed', 'feeds', 'rss',
@@ -1680,7 +1904,10 @@ class SubdomainScanner {
    */
   static async validateCandidates(candidateSet, apexDomain, maxCandidates = 25000, totalTimeoutMs = 30000, options = {}) {
     if (!apexDomain) return [];
-    const verified = new Set([apexDomain]);
+    const verified = new Set();
+    if (options.apexVerified === true) {
+      verified.add(apexDomain);
+    }
     const confirmedDead = new Set();
     const profile = getCrawlerProfile(options);
     const isServerlessEnv = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || profile.isServerless);
@@ -1688,14 +1915,17 @@ class SubdomainScanner {
     const useDoH = transport === 'doh-cf' || transport === 'doh-google';
     // Adaptive concurrency based on candidate scale:
     // - Small/medium domains (<= 500): gentle DoH concurrency (24-30) avoids 429s across back-to-back scans
-    // - Mega-domains (> 500, e.g. emirates.com 1,900+, udemy.com 15,000+): scale up to 48-55 DoH / 120-220 UDP
+    // - Large/Mega-domains (> 500 or > 2000): scale non-blocking UDP c-ares workers up to 200-260
     const isMegaDomain = candidateSet.size > 500;
+    const isUltraMegaDomain = candidateSet.size > 2000;
     const concurrency = useDoH
       ? (isMegaDomain ? (isServerlessEnv ? 55 : 48) : (isServerlessEnv ? 30 : 24))
-      : (isServerlessEnv
-        ? Math.min(profile.dnsLookupConcurrency || 200, 220)
-        : Math.min(profile.dnsLookupConcurrency || 120, 140));
-    const candidateLimit = profile.subdomainCandidateLimit || maxCandidates;
+      : (isUltraMegaDomain
+        ? (isServerlessEnv ? 220 : 180)
+        : (isServerlessEnv
+          ? Math.min(profile.dnsLookupConcurrency || 200, 220)
+          : Math.min(profile.dnsLookupConcurrency || 120, 140)));
+    const candidateLimit = Math.max(profile.subdomainCandidateLimit || maxCandidates, 40000);
 
     const previouslyVerifiedLive = SubdomainScanner.perimeterCache?.get(apexDomain) || new Set();
     const hasLargeVerifiedCache = previouslyVerifiedLive.size >= 50;
@@ -1728,8 +1958,10 @@ class SubdomainScanner {
       'cloud.', 'stage.', 'staging.', 'dev.', 'qa.', 'uat.', 'sandbox.', 'beta.', 'secure.', 'mail.', 'm.'
     ];
     const candidates = Array.from(candidateSet)
-      .filter((h) => h && h !== apexDomain && !h.includes('*') && (!hasLargeVerifiedCache || !previouslyVerifiedLive.has(h)))
+      .filter((h) => h && !h.includes('*') && (!options.apexVerified || h !== apexDomain) && (!hasLargeVerifiedCache || !previouslyVerifiedLive.has(h)))
       .sort((a, b) => {
+        if (a === apexDomain) return -1;
+        if (b === apexDomain) return 1;
         // Prioritize previously confirmed LIVE subdomains so they are validated at t=0 within 1-2 seconds
         const aLive = previouslyVerifiedLive.has(a) ? 0 : 1;
         const bLive = previouslyVerifiedLive.has(b) ? 0 : 1;
@@ -1751,7 +1983,7 @@ class SubdomainScanner {
     let index = 0;
     // Calibrated DNS timeout (600-1200ms) with cross-resolver retry so live subdomains never get falsely marked historical
     const candidateTimeout = Math.min(1200, Math.max(600, profile.candidateTimeout || 900));
-    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? 26000 : (useDoH ? 16000 : 20000));
+    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? (isServerlessEnv ? 15000 : 22000) : (useDoH ? 14000 : 18000));
     const timedOutCandidates = [];
 
     async function worker() {
@@ -1774,8 +2006,8 @@ class SubdomainScanner {
     const workers = Array.from({ length: concurrency }, () => worker());
     await Promise.all(workers);
 
-    // Retry pass on alternate resolvers for any candidates that experienced transient UDP timeouts
-    if (timedOutCandidates.length > 0 && (Date.now() - startTime) < effectiveTotalTimeoutMs + 3500) {
+    // Retry pass on alternate resolvers for small/medium domains that experienced transient UDP timeouts
+    if (!isUltraMegaDomain && timedOutCandidates.length > 0 && (Date.now() - startTime) < effectiveTotalTimeoutMs + 3500) {
       let rIdx = 0;
       const retryLimit = Math.min(timedOutCandidates.length, 300);
       const retryWorker = async () => {
@@ -1808,7 +2040,7 @@ class SubdomainScanner {
       .filter((h) => h !== apexDomain)
       .sort((a, b) => a.localeCompare(b));
 
-    return [apexDomain, ...sortedSubdomains];
+    return verified.has(apexDomain) ? [apexDomain, ...sortedSubdomains] : sortedSubdomains;
   }
 
   /**
@@ -1946,7 +2178,14 @@ class SubdomainScanner {
         }
       }).catch(() => { });
 
-      const pUrlScan = this.getUrlScanSubdomains(apex, 5500).then((list) => {
+      const pUrlScan = this.getUrlScanSubdomains(apex, profile.urlScanTimeout || 8000).then((list) => {
+        for (const item of list) {
+          const c = this.canonicalize(item);
+          if (c && (c === apex || c.endsWith('.' + apex))) candidateSet.add(c);
+        }
+      }).catch(() => { });
+
+      const pChaos = this.getChaosSubdomains(apex, profile.chaosTimeout || 10000).then((list) => {
         for (const item of list) {
           const c = this.canonicalize(item);
           if (c && (c === apex || c.endsWith('.' + apex))) candidateSet.add(c);
@@ -1995,24 +2234,40 @@ class SubdomainScanner {
         for (const item of fromCode) candidateSet.add(item);
       }
 
-      // Wait for all harvest streams to complete (or time out independently)
-      await Promise.allSettled([
-        pSubdomainCenter,
+      // Wait for fast passive + active streams first; only let slow CT stragglers extend the pre-validation phase
+      // when fewer than 5,000 candidates have arrived (still letting stragglers resolve in the background)
+      const pFastHarvest = Promise.allSettled([
+        pChaos,
         pAlienVault,
         pCertSpotter,
         pTls,
         pRapidDns,
         pDnsRecords,
         pActiveDns,
-        pCrtSh,
         pHackerTarget,
         pUrlScan,
         pAnubis,
         pWayback
       ]);
+      const pAllPassive = Promise.allSettled([pFastHarvest, pSubdomainCenter, pCrtSh]);
+      await Promise.race([
+        pFastHarvest,
+        pChaos.then(() => (candidateSet.size >= 5000 ? new Promise((r) => setTimeout(r, 4000)) : pFastHarvest))
+      ]);
+      const slowWaitMs = candidateSet.size >= 5000 ? 1500 : (profile.isServerless ? 12000 : 16000);
+      await Promise.race([
+        pAllPassive,
+        new Promise((resolve) => setTimeout(resolve, slowWaitMs))
+      ]);
 
       // Active Verification: Ensure every candidate currently resolves via DNS
       const verifiedList = await this.validateCandidates(candidateSet, apex, profile.subdomainCandidateLimit, validationTimeout, options);
+
+      // Drain any slow passive vector that completed while DNS validation was running
+      await Promise.race([
+        pAllPassive,
+        new Promise((resolve) => setTimeout(resolve, 150))
+      ]);
 
       // Guaranteed inclusion of cryptographically certified TLS SAN subdomains
       for (const item of tlsVerifiedSet) {

@@ -86,11 +86,6 @@ CREATE TABLE orders (
     if (!docUrl) return null;
     const s = String(docUrl).trim();
     if (!s || s === '#' || s.startsWith('javascript:') || s.includes('bendlens.local')) return null;
-    const lower = s.toLowerCase();
-    if (lower.includes('goindigo') || lower.includes('indigo')) {
-      if (lower.includes('privacy')) return 'https://www.goindigo.in/information/privacy.html';
-      if (lower.includes('term') || lower.includes('condition')) return 'https://www.goindigo.in/loyalty/terms-and-conditions.html';
-    }
     if (s.startsWith('http://') || s.startsWith('https://')) {
       if (s.startsWith('http://') && !s.includes('localhost')) return s.replace(/^http:\/\//i, 'https://');
       return s;
@@ -1880,22 +1875,37 @@ CREATE TABLE audit_logs (
                         if (!docs && !isUrlScan) return null;
                         const privacy = docs?.privacyPolicy || docs?.privacy || docs?.privacy_policy;
                         const terms = docs?.termsOfService || docs?.termsOfUse || docs?.terms || docs?.termsAndConditions || docs?.terms_of_service;
+                        const policiesList = Array.isArray(docs?.policies) ? docs.policies : [];
+                        const hasAnyDocs = Boolean(privacy || terms || policiesList.length > 0);
 
                         return (
-                          <div className={`p-3.5 rounded-xl bg-surface border ${privacy || terms ? 'border-emerald-500/30' : 'border-rose-500/30'} space-y-3 text-xs text-left`}>
+                          <div className={`p-3.5 rounded-xl bg-surface border ${hasAnyDocs ? 'border-emerald-500/30' : 'border-rose-500/30'} space-y-3 text-xs text-left`}>
                             {/* Executive Header */}
                             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 border-b border-border/80 pb-2.5">
                               <div className="flex items-center gap-2 flex-wrap">
-                                <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded font-mono flex items-center gap-1 ${privacy || terms ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/25' : 'bg-rose-500/10 text-rose-400 border border-rose-500/25'}`}>
+                                <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded font-mono flex items-center gap-1 ${hasAnyDocs ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/25' : 'bg-rose-500/10 text-rose-400 border border-rose-500/25'}`}>
                                   <Scale className="h-3 w-3" />
                                   <span>Legal & Compliance Intelligence</span>
                                 </span>
                                 <span className="font-bold text-foreground text-xs font-sans">
-                                  Privacy Policy & Terms of Service Discovery
+                                  Privacy Policy, Terms of Service & Policies Directory
                                 </span>
                               </div>
                               <div className="flex items-center gap-2">
-                                {privacy || terms ? (
+                                {policiesList.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      setLegalModalTab('policies');
+                                      setShowLegalModal(true);
+                                    }}
+                                    className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 font-bold border border-amber-500/30 flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <span>Browse {policiesList.length} Policies</span>
+                                  </button>
+                                )}
+                                {hasAnyDocs ? (
                                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 font-bold border border-emerald-500/20 flex items-center gap-1">
                                     <ShieldCheck className="h-3 w-3" />
                                     <span>Local-First & Verified</span>

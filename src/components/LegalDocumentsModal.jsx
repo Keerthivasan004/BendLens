@@ -6,7 +6,7 @@ import {
   X, ShieldCheck, FileText, Scale, Search, Copy, Check,
   Download, ExternalLink, Calendar, BookOpen, Clock,
   RefreshCw, CheckCircle2, AlertCircle, Info, ChevronRight,
-  Edit3, Save, Maximize2, Minimize2, Globe, Code2
+  Edit3, Save, Maximize2, Minimize2, Globe, Code2, FolderOpen
 } from 'lucide-react';
 
 const BENDLENS_PRIVACY_POLICY = {
@@ -264,7 +264,7 @@ export default function LegalDocumentsModal({
   initialTab = 'privacy'
 }) {
   const [mounted, setMounted] = useState(false);
-  const [activeTab, setActiveTab] = useState(initialTab); // 'privacy' | 'terms' | 'compliance'
+  const [activeTab, setActiveTab] = useState(initialTab); // 'privacy' | 'terms' | 'policies' | 'compliance'
   const [isFullscreen, setIsFullscreen] = useState(true);
   const [viewMode, setViewMode] = useState('formatted'); // 'formatted' (Website Layout) | 'raw' (Markdown Code)
   const [searchQuery, setSearchQuery] = useState('');
@@ -274,6 +274,11 @@ export default function LegalDocumentsModal({
   const [loadError, setLoadError] = useState(null);
   const [isEditing, setIsEditing] = useState(false);
   const [customContent, setCustomContent] = useState('');
+  const [policySearch, setPolicySearch] = useState('');
+  const [policyCategory, setPolicyCategory] = useState('All');
+  const [selectedPolicyUrl, setSelectedPolicyUrl] = useState(null);
+  const [policyCache, setPolicyCache] = useState({});
+  const [loadingPolicyUrl, setLoadingPolicyUrl] = useState(null);
 
   const hasAttemptedFetchRef = useRef(false);
   const lastTargetRef = useRef(targetUrl);
@@ -291,6 +296,8 @@ export default function LegalDocumentsModal({
     setLiveDocs(legalDocuments || null);
     setLoadError(null);
     setIsEditing(false);
+    setSelectedPolicyUrl(null);
+    setPolicyCache({});
     const pLive = Boolean(
       legalDocuments?.privacyPolicy?.content?.length > 80 &&
       legalDocuments.privacyPolicy.source !== 'statutory_compliance_engine' &&
@@ -313,6 +320,8 @@ export default function LegalDocumentsModal({
       if (initialTab) {
         if (initialTab === 'terms' || initialTab === 'termsOfUse' || initialTab === 'term' || initialTab === 'terms-of-use') {
           setActiveTab('terms');
+        } else if (initialTab === 'policies' || initialTab === 'policy') {
+          setActiveTab('policies');
         } else if (initialTab === 'compliance') {
           setActiveTab('compliance');
         } else {
@@ -419,10 +428,18 @@ export default function LegalDocumentsModal({
           };
           const mergedP = isBetterDoc(nextP, prevP) ? nextP : prevP;
           const mergedT = isBetterDoc(nextT, prevT) ? nextT : prevT;
+          const prevPolicies = Array.isArray(prev?.policies) ? prev.policies : (Array.isArray(legalDocuments?.policies) ? legalDocuments.policies : []);
+          const nextPolicies = Array.isArray(data.legalDocuments.policies) ? data.legalDocuments.policies : [];
+          const mergedPolicies = nextPolicies.length >= prevPolicies.length ? nextPolicies : prevPolicies;
+          const prevHubs = Array.isArray(prev?.policyHubUrls) ? prev.policyHubUrls : (Array.isArray(legalDocuments?.policyHubUrls) ? legalDocuments.policyHubUrls : []);
+          const nextHubs = Array.isArray(data.legalDocuments.policyHubUrls) ? data.legalDocuments.policyHubUrls : [];
           return {
-            hasLegalDocuments: Boolean(mergedP || mergedT),
+            hasLegalDocuments: Boolean(mergedP || mergedT || mergedPolicies.length > 0),
             privacyPolicy: mergedP,
-            termsOfService: mergedT
+            termsOfService: mergedT,
+            policies: mergedPolicies,
+            policiesCount: mergedPolicies.length,
+            policyHubUrls: nextHubs.length >= prevHubs.length ? nextHubs : prevHubs
           };
         });
       }
@@ -460,11 +477,74 @@ export default function LegalDocumentsModal({
     return null;
   }, [cleanHost, isBendLensTarget, liveDocs, legalDocuments, targetUrl, normalizedTargetUrl]);
 
+  const policiesList = useMemo(() => {
+    const raw = liveDocs?.policies || legalDocuments?.policies || [];
+    return Array.isArray(raw) ? raw : [];
+  }, [liveDocs, legalDocuments]);
+
+  const policyCategories = useMemo(() => {
+    const cats = new Set(['All']);
+    for (const p of policiesList) {
+      if (p?.category) cats.add(p.category);
+    }
+    return Array.from(cats);
+  }, [policiesList]);
+
+  const filteredPolicies = useMemo(() => {
+    const q = policySearch.trim().toLowerCase();
+    return policiesList.filter((p) => {
+      if (policyCategory !== 'All' && p.category !== policyCategory) return false;
+      if (q) {
+        return (
+          (p.title || '').toLowerCase().includes(q) ||
+          (p.category || '').toLowerCase().includes(q) ||
+          (p.url || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [policiesList, policyCategory, policySearch]);
+
+  const handleSelectPolicy = async (pol) => {
+    if (!pol?.url) return;
+    setSelectedPolicyUrl(pol.url);
+    setSearchQuery('');
+    if (pol.content || policyCache[pol.url]) return;
+    setLoadingPolicyUrl(pol.url);
+    try {
+      const res = await fetch(`/api/legal?docUrl=${encodeURIComponent(pol.url)}&title=${encodeURIComponent(pol.title || 'Policy Document')}`);
+      if (res.ok) {
+        const d = await res.json();
+        if (d.success && d.policyDocument) {
+          setPolicyCache((prev) => ({ ...prev, [pol.url]: d.policyDocument }));
+        }
+      }
+    } catch { }
+    finally {
+      setLoadingPolicyUrl(null);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'policies' && policiesList.length > 0 && !selectedPolicyUrl) {
+      handleSelectPolicy(policiesList[0]);
+    }
+  }, [activeTab, policiesList]);
+
+  const selectedPolicyDoc = useMemo(() => {
+    if (!selectedPolicyUrl) return null;
+    const base = policiesList.find(p => p.url === selectedPolicyUrl) || null;
+    const cached = policyCache[selectedPolicyUrl] || null;
+    if (cached) return { ...(base || {}), ...cached };
+    return base;
+  }, [selectedPolicyUrl, policiesList, policyCache]);
+
   // Selected document based on active tab (null if origin does not publish document)
   const currentDoc = useMemo(() => {
     if (activeTab === 'terms') return termsDoc;
+    if (activeTab === 'policies') return selectedPolicyDoc;
     return privacyDoc;
-  }, [activeTab, privacyDoc, termsDoc]);
+  }, [activeTab, privacyDoc, termsDoc, selectedPolicyDoc]);
 
   // Detect if document content or URL was corrupted by a CSS stylesheet file
   const isDocCss = useMemo(() => {
@@ -704,6 +784,31 @@ export default function LegalDocumentsModal({
 
             <button
               type="button"
+              onClick={() => { setActiveTab('policies'); setSearchQuery(''); }}
+              className={`px-3.5 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-2 ${activeTab === 'policies'
+                ? 'bg-amber-500/15 text-amber-400 font-bold border border-amber-500/30 shadow-xs'
+                : 'text-muted hover:text-foreground'
+                }`}
+            >
+              <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+              <span>Policies</span>
+              {policiesList.length > 0 ? (
+                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-surface text-muted border border-border">
+                  {policiesList.length} docs
+                </span>
+              ) : isLoading ? (
+                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-brand/10 text-brand border border-brand/20 font-bold animate-pulse">
+                  Scanning...
+                </span>
+              ) : (
+                <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-surface text-muted border border-border">
+                  0
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => { setActiveTab('compliance'); setSearchQuery(''); }}
               className={`px-3.5 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-2 ${activeTab === 'compliance'
                 ? 'bg-violet-500/15 text-violet-400 font-bold border border-violet-500/30 shadow-xs'
@@ -872,6 +977,170 @@ export default function LegalDocumentsModal({
                 Probing target origin for live Privacy Policy and Terms of Service / Terms of Use endpoints...
               </p>
             </div>
+          ) : activeTab === 'policies' ? (
+            /* MULTI-POLICY DIRECTORY & READER TAB */
+            <div className={`mx-auto space-y-5 ${isFullscreen ? 'max-w-7xl' : 'max-w-5xl'}`}>
+              {policiesList.length === 0 ? (
+                <div className="min-h-[340px] flex flex-col items-center justify-center p-8 text-center space-y-3">
+                  <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-amber-400">
+                    <FolderOpen className="h-9 w-9" />
+                  </div>
+                  <div className="font-bold text-base text-foreground">No Policy Hub / Multi-Policy Directory Detected</div>
+                  <p className="text-xs text-muted max-w-md">
+                    {cleanHost} did not expose a multi-document Policies directory in its navigation or client bundles. Check Privacy Policy and Terms of Service tabs or click Probe Origin Live.
+                  </p>
+                  {targetUrl && !isBendLensTarget && (
+                    <button
+                      type="button"
+                      onClick={() => fetchOnDemand(true)}
+                      disabled={isLoading}
+                      className="px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                      <span>Probe Origin Live</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Left Directory Sidebar */}
+                  <div className="lg:col-span-4 space-y-3 p-3.5 rounded-2xl bg-surface-raised border border-border lg:sticky lg:top-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold font-mono uppercase text-amber-400 flex items-center gap-1.5">
+                        <FolderOpen className="h-4 w-4" />
+                        <span>Policies ({filteredPolicies.length}/{policiesList.length})</span>
+                      </span>
+                    </div>
+
+                    <div className="relative">
+                      <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 top-2 pointer-events-none" />
+                      <input
+                        type="text"
+                        placeholder="Filter policies..."
+                        value={policySearch}
+                        onChange={(e) => setPolicySearch(e.target.value)}
+                        className="w-full pl-8 pr-2.5 py-1.5 text-xs rounded-lg bg-surface border border-border text-foreground placeholder:text-muted focus:outline-none focus:border-brand"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {policyCategories.map((cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setPolicyCategory(cat)}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-mono transition-colors cursor-pointer ${policyCategory === cat
+                            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold'
+                            : 'bg-surface text-muted hover:text-foreground border border-border'
+                            }`}
+                        >
+                          {cat}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="max-h-[58vh] overflow-y-auto space-y-1.5 pr-1">
+                      {filteredPolicies.map((pol, idx) => {
+                        const isSelected = selectedPolicyUrl === pol.url;
+                        const isPrivacyItem = pol.docType === 'privacy';
+                        const isTermsItem = pol.docType === 'terms';
+                        return (
+                          <button
+                            key={pol.url || idx}
+                            type="button"
+                            onClick={() => handleSelectPolicy(pol)}
+                            className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer space-y-1 ${isSelected
+                              ? 'bg-brand/15 border-brand/50 shadow-xs'
+                              : 'bg-surface hover:bg-surface-card border-border'
+                              }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="text-xs font-semibold text-foreground leading-snug line-clamp-2">
+                                {pol.title}
+                              </span>
+                              <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded shrink-0 uppercase border ${pol.format === 'pdf'
+                                ? 'bg-rose-500/10 text-rose-400 border-rose-500/25'
+                                : 'bg-cyan-500/10 text-cyan-400 border-cyan-500/25'
+                                }`}>
+                                {pol.format || 'html'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono text-muted">
+                              <span className={`px-1.5 py-0.2 rounded border ${isPrivacyItem
+                                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
+                                : isTermsItem
+                                  ? 'bg-sky-500/10 text-sky-400 border-sky-500/25'
+                                  : 'bg-surface-raised text-muted border-border'
+                                }`}>
+                                {pol.category}
+                              </span>
+                              {(policyCache[pol.url]?.wordCount || pol.wordCount) > 0 && (
+                                <span>{(policyCache[pol.url]?.wordCount || pol.wordCount).toLocaleString()} words</span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Right Policy Content Viewer */}
+                  <div className="lg:col-span-8 space-y-4">
+                    {loadingPolicyUrl === selectedPolicyUrl ? (
+                      <div className="p-12 rounded-2xl bg-surface-raised border border-border flex flex-col items-center justify-center text-center space-y-3">
+                        <RefreshCw className="h-7 w-7 text-brand animate-spin" />
+                        <div className="text-sm font-bold text-foreground">Extracting Policy Document...</div>
+                        <p className="text-xs text-muted font-mono break-all max-w-md">{selectedPolicyUrl}</p>
+                      </div>
+                    ) : selectedPolicyDoc?.content ? (
+                      viewMode === 'formatted' ? (
+                        <AuthenticWebsiteRenderer
+                          content={selectedPolicyDoc.content}
+                          searchQuery={searchQuery}
+                          currentDoc={selectedPolicyDoc}
+                          cleanHost={cleanHost}
+                          targetUrl={normalizedTargetUrl || targetUrl}
+                          activeTab={activeTab}
+                          onProbeLive={null}
+                          isLoading={false}
+                        />
+                      ) : (
+                        <div className="p-6 rounded-2xl bg-surface border border-border font-mono text-xs sm:text-sm whitespace-pre-wrap text-foreground">
+                          {sanitizeLegalMarkdown(selectedPolicyDoc.content, cleanHost, normalizedTargetUrl || targetUrl, selectedPolicyDoc.url)}
+                        </div>
+                      )
+                    ) : selectedPolicyDoc ? (
+                      <div className="p-8 rounded-2xl bg-surface-raised border border-border space-y-4">
+                        <div className="flex items-start justify-between gap-3 flex-wrap">
+                          <div>
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 uppercase">
+                              {selectedPolicyDoc.category}
+                            </span>
+                            <h3 className="text-lg font-bold text-foreground mt-2">{selectedPolicyDoc.title}</h3>
+                            <p className="text-xs font-mono text-muted break-all mt-1">{selectedPolicyDoc.url}</p>
+                          </div>
+                          {safeHttpsUrl(selectedPolicyDoc.url, targetUrl, cleanHost, activeTab) && (
+                            <a
+                              href={safeHttpsUrl(selectedPolicyDoc.url, targetUrl, cleanHost, activeTab)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-brand text-white hover:opacity-90 flex items-center gap-1.5"
+                            >
+                              <span>Open Original Document</span>
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-10 rounded-2xl bg-surface-raised border border-border text-center text-xs text-muted">
+                        Select any policy from the directory on the left to inspect its contents or open the official document.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           ) : activeTab === 'compliance' ? (
             /* COMPLIANCE OVERVIEW TAB */
             <div className={`space-y-6 mx-auto ${isFullscreen ? 'max-w-6xl' : 'max-w-4xl'}`}>
@@ -961,6 +1230,33 @@ export default function LegalDocumentsModal({
                   )}
                 </div>
               </div>
+
+              {/* Policies Directory Summary (when site publishes multi-policy hub) */}
+              {policiesList.length > 0 && (
+                <div className="p-4 rounded-xl bg-surface border border-amber-500/30 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-amber-400 flex items-center gap-1.5 font-mono uppercase">
+                      <FolderOpen className="h-4 w-4" />
+                      <span>Discovered Organizational Policies ({policiesList.length})</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('policies')}
+                      className="text-xs font-mono text-amber-400 hover:text-amber-300 font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>Browse All {policiesList.length} Policies</span>
+                      <ChevronRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {policyCategories.filter(c => c !== 'All').map((cat) => (
+                      <span key={cat} className="text-[10px] font-mono px-2 py-0.5 rounded bg-surface-raised border border-border text-foreground">
+                        {cat}: {policiesList.filter(p => p.category === cat).length}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Verified Key Compliance Clauses */}
               <div className="p-4 sm:p-5 rounded-xl bg-surface border border-border space-y-3">
