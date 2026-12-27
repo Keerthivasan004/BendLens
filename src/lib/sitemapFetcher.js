@@ -1142,7 +1142,7 @@ export async function fetchSitemap(rawUrl, options = {}) {
   const rawBudget = Number(options.budgetMs);
   const globalDeadline = Number.isFinite(rawBudget) && rawBudget > 0
     ? startTime + rawBudget
-    : (isServerless ? startTime + 55000 : Infinity);
+    : (isServerless ? startTime + 48000 : Infinity);
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const abortSignal = options.signal || null;
   const isAborted = () => Boolean(abortSignal && abortSignal.aborted);
@@ -1993,6 +1993,88 @@ export async function fetchSitemap(rawUrl, options = {}) {
       }
     }
 
+    // STEP 4.5: Cloud-IP Edge Mirror Fallback (runs ONLY when direct fetches returned 0 URLs, e.g. Vercel AWS IP blocked)
+    if (allUrls.length === 0 && !isAborted() && Date.now() < globalDeadline) {
+      let host = '';
+      try { host = new URL(canonicalOrigin).hostname; } catch {}
+      const baseApex = getBaseDomain(host);
+      const isLocalTarget = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\d+\.\d+\.\d+\.\d+)$/i.test(host);
+
+      if (!isLocalTarget && baseApex) {
+        const mirrorRobotsUrl = `https://r.jina.ai/${canonicalOrigin}/robots.txt`;
+        const mirrorHomeUrl = `https://r.jina.ai/${canonicalOrigin}/`;
+        const [mrRes, mhRes] = await Promise.all([
+          safeFetchBuffer(mirrorRobotsUrl, {
+            timeoutMs: Math.min(7000, Math.max(2000, globalDeadline - Date.now())),
+            accept: 'text/plain,*/*;q=0.8',
+            retries: 0
+          }),
+          safeFetchBuffer(mirrorHomeUrl, {
+            timeoutMs: Math.min(8000, Math.max(2000, globalDeadline - Date.now())),
+            accept: 'text/plain,text/markdown,*/*;q=0.8',
+            retries: 0
+          })
+        ]);
+
+        if (mrRes.ok && mrRes.buffer.length > 0) {
+          const robotsMirrorText = mrRes.buffer.toString('utf-8');
+          const parsedMirrorRobots = parseRobotsTxt(robotsMirrorText, canonicalOrigin);
+          if (parsedMirrorRobots.sitemaps.length > 0) {
+            robotsTxtFound = true;
+            robotsSitemaps = parsedMirrorRobots.sitemaps;
+            for (const smUrl of parsedMirrorRobots.sitemaps) {
+              enqueueSitemap(smUrl, 'robots-mirror');
+            }
+            if (hasQueuedSitemaps()) {
+              await processQueue(6);
+            }
+          }
+        }
+
+        // Extract authentic same-apex URLs from mirrored homepage if still 0 URLs
+        if (allUrls.length === 0 && mhRes.ok && mhRes.buffer.length > 0) {
+          const mdText = mhRes.buffer.toString('utf-8');
+          const mdLinks = [];
+          const seenMd = new Set();
+          const urlRe = /https?:\/\/[^\s)"'<>\\]+/gi;
+          let um;
+          while ((um = urlRe.exec(mdText)) !== null) {
+            const rawLink = um[0].replace(/[.,;:]+$/, '');
+            try {
+              const u = new URL(rawLink);
+              if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+              if (!isSameApexHost(u.hostname, baseApex)) continue;
+              if (isSkippedTrackerHost(u.hostname)) continue;
+              if (STATIC_SKIP_EXT.test(u.pathname)) continue;
+              u.hash = '';
+              if (!seenMd.has(u.href)) {
+                seenMd.add(u.href);
+                mdLinks.push(u.href);
+              }
+            } catch {}
+          }
+          if (mdLinks.length > 0) {
+            usedHtmlFallback = true;
+            const before = allUrls.length;
+            addUrls(mdLinks.map((loc) => ({ loc })), mirrorHomeUrl, 'html-crawl');
+            sitemapsDiscovered.push({
+              url: mirrorHomeUrl,
+              finalUrl: mirrorHomeUrl,
+              discoveredVia: 'edge-mirror',
+              type: 'html-crawl',
+              status: 200,
+              urlCount: mdLinks.length,
+              uniqueAdded: allUrls.length - before,
+              childCount: 0,
+              sizeBytes: mhRes.sizeBytes,
+              contentType: mhRes.contentType,
+              error: null
+            });
+          }
+        }
+      }
+    }
+
     // STEP 5: Public Internet Archive CDX Index Fallback (last resort when live site yielded 0 URLs — e.g. strict WAF/403)
     if (allUrls.length === 0 && Date.now() < globalDeadline) {
       let host = '';
@@ -2054,7 +2136,8 @@ export async function fetchSitemap(rawUrl, options = {}) {
   const errorSitemaps = sitemapsDiscovered.filter(s => s.type === 'error');
 
   let status = 'not_found';
-  if (allUrls.length > 0 && hasXmlSitemap) {
+  const hasXmlUrls = hasXmlSitemap || allUrls.some(u => u.discoveryMethod === 'xml-sitemap');
+  if (allUrls.length > 0 && hasXmlUrls) {
     status = 'found';
   } else if (allUrls.length > 0 && usedSpaDiscovery) {
     status = 'spa_generated';
@@ -2088,7 +2171,7 @@ export async function fetchSitemap(rawUrl, options = {}) {
             : status === 'html_fallback'
               ? `No XML sitemap was published on ${canonicalOrigin}. Discovered ${allUrls.length.toLocaleString()} authentic URLs via internal HTML link crawl${usedFeedDiscovery ? ' and RSS/Atom feeds' : ''}.`
               : status === 'not_found'
-                ? `No XML sitemap, HTML links, JS routes, feeds, or indexed archive pages were found on ${canonicalOrigin} after checking robots.txt and ${probedPaths.length} standard paths.`
+                ? `No XML sitemap, HTML links, JS routes, feeds, or indexed archive pages were found on ${canonicalOrigin} after checking robots.txt and ${probedPaths.length} standard paths.${homepageError ? ` (Direct response: ${homepageError})` : ''}`
                 : status === 'found_empty'
                   ? `Sitemap file was found, but it contained no URL entries.`
                   : null,

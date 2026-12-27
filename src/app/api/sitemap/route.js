@@ -3,7 +3,7 @@ import { fetchSitemap, extractSitemapFromHar, buildXmlSitemap } from '@/lib/site
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
-export const maxDuration = 300;
+export const maxDuration = 60;
 
 const NO_STORE_HEADERS = {
   'Cache-Control': 'no-store, no-cache, must-revalidate'
@@ -181,15 +181,20 @@ export async function POST(request) {
     // without V8 JSON.stringify string-size limits, with real-time progress & abort propagation.
     if (wantsStream && format !== 'xml') {
       const encoder = new TextEncoder();
+      // Dedicated AbortController wired ONLY to stream cancel() — avoids premature aborts
+      // caused by request.signal firing after POST body consumption on Vercel/serverless proxies.
+      const crawlAbort = new AbortController();
+      let closed = false;
+
       const stream = new ReadableStream({
         async start(controller) {
-          let closed = false;
           const send = (obj) => {
             if (closed) return;
             try {
               controller.enqueue(encoder.encode(JSON.stringify(obj) + '\n'));
             } catch {
               closed = true;
+              try { crawlAbort.abort(); } catch {}
             }
           };
 
@@ -203,11 +208,11 @@ export async function POST(request) {
               includeHtmlFallback: parseBooleanParam(body.includeHtmlFallback, true),
               timeoutMs: body.timeoutMs,
               buildTree: false,
-              signal: request.signal,
+              signal: crawlAbort.signal,
               onProgress: (p) => send({ type: 'progress', ...p })
             });
 
-            if (request.signal?.aborted) {
+            if (crawlAbort.signal.aborted || closed) {
               closed = true;
               try { controller.close(); } catch {}
               return;
@@ -219,7 +224,7 @@ export async function POST(request) {
             // Emit URLs in 5,000-item chunks so even 500,000+ URLs never exceed JSON string limits
             const CHUNK_SIZE = 5000;
             for (let i = 0; i < urls.length; i += CHUNK_SIZE) {
-              if (closed || request.signal?.aborted) break;
+              if (closed || crawlAbort.signal.aborted) break;
               send({ type: 'urls', items: urls.slice(i, i + CHUNK_SIZE), offset: i, total: urls.length });
             }
 
@@ -232,6 +237,10 @@ export async function POST(request) {
               try { controller.close(); } catch {}
             }
           }
+        },
+        cancel() {
+          closed = true;
+          try { crawlAbort.abort(); } catch {}
         }
       });
 
@@ -250,8 +259,7 @@ export async function POST(request) {
       maxUrls: body.maxUrls,
       maxFallbackPages: body.maxFallbackPages,
       includeHtmlFallback: parseBooleanParam(body.includeHtmlFallback, true),
-      timeoutMs: body.timeoutMs,
-      signal: request.signal
+      timeoutMs: body.timeoutMs
     });
 
     if (format === 'xml') {
