@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import Link from 'next/link';
 import Logo from '@/components/Logo';
 import UpdateIndicator from '@/components/UpdateIndicator';
 import ThemeToggle from '@/components/ThemeToggle';
@@ -8,7 +9,7 @@ import useIsDesktop from '@/lib/useIsDesktop';
 import {
   FolderSearch, Play, Download, Sparkles, Database,
   FileCode, Cpu, CheckCircle2, RefreshCw,
-  Activity, ChevronRight, Globe, Printer, Cloud, Layers, Code2, Workflow, Scale, ShieldCheck
+  Activity, ChevronRight, Globe, Printer, Cloud, Layers, Code2, Workflow, Scale, ShieldCheck, FolderTree
 } from 'lucide-react';
 import { openAndPrintApiReport } from '@/lib/generators/apiPdfReportGenerator';
 import { getApiServicesCount } from '@/lib/apiCountHelper';
@@ -117,6 +118,14 @@ export default function Header({
 
             {/* System controls */}
             <div className="flex items-center gap-2 shrink-0 self-end lg:self-center">
+              <Link
+                href="/sitemap"
+                className="btn-secondary text-xs py-2 px-3 whitespace-nowrap flex items-center gap-1.5"
+                title="Open standalone Website Sitemap Explorer"
+              >
+                <FolderTree className="h-3.5 w-3.5 text-brand" />
+                <span className="hidden sm:inline">Sitemap</span>
+              </Link>
               {onDownloadApp && !isDesktop && !isLocal && (
                 <button
                   onClick={onDownloadApp}

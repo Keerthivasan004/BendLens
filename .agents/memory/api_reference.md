@@ -331,6 +331,19 @@ Discovers and extracts authentic Privacy Policy, Terms of Service, and Multi-Pol
 
 
 
+## 17. GET / POST `/api/sitemap`
+Standalone Website Sitemap Discovery & Extraction route (completely separate from `/api/crawl`, `/api/git-clone`, `/api/analyze`, and `/api/legal`).
+- **Query Parameters (GET)**:
+  - `?url=https://example.com` (required): Website URL or direct `.xml` / `.xml.gz` / `.txt` sitemap URL.
+  - `?format=json|xml` (optional, default `json`): Returns structured JSON or downloadable `sitemap.xml`.
+  - `?includeHtmlFallback=true|false` (optional, default `true`): Falls back to bounded same-origin HTML `<a href>` crawling if no XML sitemap exists.
+  - `?maxChildSitemaps=50`, `?maxUrls=10000`, `?maxFallbackPages=60` (optional bounds).
+- **POST Body (JSON)**: `{ "url": "...", "stream": true, "includeHtmlFallback": true, "format": "json" }` (or `{ "har": { ... }, "fileName": "capture.har", "includeCapturedHtmlLinks": true }`). When `stream: true` (or `Accept: application/x-ndjson`), returns live `application/x-ndjson` progress events plus chunked `urls` batches (5,000 items per line) to support 100,000+ URLs without JSON string-size limits, with `request.signal` abort propagation.
+- **POST Body (`multipart/form-data`)**: `file=<capture.har>` (up to 150 MB), optional `includeCapturedHtmlLinks`, `maxUrls` (uncapped by default; 250k OOM ceiling), `format=json|xml`. Parsed 100% in-memory with zero disk writes; extracts across all same-apex subdomains (XML sitemaps, visited pages, HTML links, SPA `Referer` routes, redirects) while ignoring `Authorization`, `Cookie`, and POST request body secrets.
+- **Response (`format=json`)**: `{ success, data: { targetUrl, canonicalOrigin, status, notice, error, durationMs, robotsTxt, probedPaths, sitemaps, sections, urls, tree, stats } }`.
+
+---
+
 ## Subdomain Crawler & Endpoint Count Contract
 - `/api/crawl`, `/api/analyze`, and `/api/git-clone` attach `result.subdomains` and `result.openApiSpec` with `servers` and `x-subdomains`.
 - Discovered endpoints carry `subdomain` and `origin` metadata, preserved across all derivation pipelines (`UniversalApiCrawler`, `ProjectAnalyzer`, `landingEndpointsList`, `DeveloperView.jsx`, and `getApiEndpointsBreakdown`).

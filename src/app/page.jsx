@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 import Logo from '@/components/Logo';
 import UpdateIndicator from '@/components/UpdateIndicator';
 import DownloadModal from '@/components/DownloadModal';
@@ -12,7 +13,7 @@ import {
   CheckCircle2, ArrowRight, ShieldCheck, HardDrive, Terminal,
   UploadCloud, GitBranch, Globe, Laptop, Lock, AlertTriangle, AlertCircle, Download, Zap, RefreshCw,
   Clock, Timer, X, Cloud, Search, Copy, Check, ChevronDown, ChevronUp, ExternalLink, Code2, Server, Network, Workflow,
-  Scale, FileText, Activity
+  Scale, FileText, Activity, FolderTree
 } from 'lucide-react';
 import ApiBreakdownModal from '@/components/ApiBreakdownModal';
 import SubdomainsModal from '@/components/SubdomainsModal';
@@ -538,6 +539,15 @@ CREATE TABLE orders (
           <Logo size="md" />
 
           <div className="flex items-center gap-2.5">
+            <Link
+              href="/sitemap"
+              className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5 whitespace-nowrap"
+              title="Open standalone Website Sitemap Explorer"
+            >
+              <FolderTree className="h-3.5 w-3.5 text-brand" />
+              <span className="hidden sm:inline">Sitemap</span>
+            </Link>
+
             <UpdateIndicator />
 
             {isLocalApp && (
