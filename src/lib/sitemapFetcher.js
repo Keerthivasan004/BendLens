@@ -132,7 +132,7 @@ function isLooksLikeDirectSitemapUrl(urlObj) {
  */
 async function safeFetchBufferOnce(url, options = {}) {
   const timeoutMs = options.timeoutMs || 10000;
-  const maxBytes = options.maxBytes || 15 * 1024 * 1024; // 15 MB safety ceiling per sitemap
+  const maxBytes = options.maxBytes || 50 * 1024 * 1024; // Official sitemaps.org 50 MB uncompressed spec limit
   const controller = new AbortController();
   let timer = null;
 
@@ -143,7 +143,7 @@ async function safeFetchBufferOnce(url, options = {}) {
       signal: controller.signal,
       headers: {
         'User-Agent': pickUserAgent(options.uaSeed || 0),
-        'Accept': options.accept || 'application/xml, text/xml, application/rss+xml, text/plain, text/html;q=0.9, */*;q=0.8',
+        'Accept': options.accept || 'application/xml, text/xml, application/rss+xml, application/atom+xml, text/plain;q=0.8, */*;q=0.5',
         // Avoid Accept-Language / Cache-Control: no-cache — Akamai/enterprise CDNs return synthetic 201/403 Access Denied when present
         ...(options.headers || {})
       }
@@ -1285,9 +1285,10 @@ export async function fetchSitemap(rawUrl, options = {}) {
       await Promise.all(
         batch.map(async (item, idx) => {
           if (isAborted() || Date.now() >= globalDeadline) return;
-          const res = await safeFetchBuffer(item.url, {
+          let res = await safeFetchBuffer(item.url, {
             timeoutMs: Math.min(timeoutMs, Math.max(2000, globalDeadline - Date.now())),
-            uaSeed: idx
+            accept: 'application/xml, text/xml, application/rss+xml, application/atom+xml, text/plain;q=0.8, */*;q=0.5',
+            uaSeed: 0
           });
           processedSitemapsCount++;
 
@@ -1303,14 +1304,47 @@ export async function fetchSitemap(rawUrl, options = {}) {
               childCount: 0,
               sizeBytes: res.sizeBytes || 0,
               contentType: res.contentType || '',
-              error: res.error || 'Failed to fetch sitemap'
+              error: res.status === 404
+                ? 'HTTP 404 Not Found on target server (dead link in sitemap index)'
+                : (res.error || 'Failed to fetch sitemap')
             });
             emitProgress('sitemaps', item.url);
             return;
           }
 
-          const decoded = decodeSitemapBuffer(res.buffer, res.contentType, res.finalUrl || item.url);
-          const parsed = parseSitemapContent(decoded, res.finalUrl || item.url, res.contentType);
+          let decoded = decodeSitemapBuffer(res.buffer, res.contentType, res.finalUrl || item.url);
+          let parsed = parseSitemapContent(decoded, res.finalUrl || item.url, res.contentType);
+
+          // If an XML sitemap URL returned HTML (e.g. content-negotiation glitch or transient redirect like /sgsync),
+          // wait briefly and retry with strict XML Accept header (max 2 retries) before marking as HTML.
+          if (parsed.type === 'html' && /\.xml(\.gz)?(\?|$)/i.test(item.url) && !isAborted() && Date.now() < globalDeadline) {
+            const isSameUrl = res.finalUrl === item.url;
+            const retryDelays = isSameUrl ? [350, 900] : [500, 1400];
+            for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+              if (isAborted() || Date.now() >= globalDeadline) break;
+              await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+              const retryRes = await safeFetchBuffer(item.url, {
+                timeoutMs: Math.min(timeoutMs, Math.max(2000, globalDeadline - Date.now())),
+                accept: 'application/xml, text/xml, */*;q=0.1',
+                uaSeed: attempt === 0 ? 0 : 1,
+                retries: 1
+              });
+              if (retryRes.ok) {
+                const retryDecoded = decodeSitemapBuffer(retryRes.buffer, retryRes.contentType, retryRes.finalUrl || item.url);
+                const retryParsed = parseSitemapContent(retryDecoded, retryRes.finalUrl || item.url, retryRes.contentType);
+                if (retryParsed.type !== 'html') {
+                  res = retryRes;
+                  decoded = retryDecoded;
+                  parsed = retryParsed;
+                  break;
+                }
+                // Stop retrying early if both attempts redirected to the exact same permanent HTML destination
+                if (attempt === 0 && retryRes.finalUrl === res.finalUrl && retryRes.finalUrl !== item.url && !/sgsync|challenge|sorry/i.test(retryRes.finalUrl)) {
+                  break;
+                }
+              }
+            }
+          }
 
           if (parsed.type === 'index') {
             sitemapsDiscovered.push({
@@ -1363,7 +1397,9 @@ export async function fetchSitemap(rawUrl, options = {}) {
               sizeBytes: res.sizeBytes,
               contentType: res.contentType,
               error: parsed.type === 'html'
-                ? 'Returned HTML instead of XML sitemap'
+                ? (res.finalUrl && res.finalUrl !== item.url
+                    ? `Redirected to HTML page (${res.finalUrl}) instead of XML sitemap`
+                    : 'Returned HTML instead of XML sitemap')
                 : 'Unrecognized sitemap format'
             });
           }
