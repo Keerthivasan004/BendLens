@@ -3289,18 +3289,57 @@ class UniversalApiCrawler {
         backendDomains,
         frameworksDetected
       });
-      // Resolve authentic Privacy Policy, Terms of Service, and Policy Hub documents
+      // Resolve authentic Privacy Policy, Terms of Service, and late background subdomain discovery IN PARALLEL
+      // so legal wait time can never starve lateHarvest (subdomains, endpoint counts, or API counts).
       let legalDocuments = { hasLegalDocuments: false, privacyPolicy: null, termsOfService: null, policies: [], policiesCount: 0, policyHubUrls: [] };
       const safeLegalTarget = (effectiveDocUrl || href || origin || '').replace(/^http:\/\//i, 'https://');
       const safeLegalOrigin = (effectiveDocUrl ? new URL(effectiveDocUrl).origin : origin || '').replace(/^http:\/\//i, 'https://');
+      const pLateHarvestTask = (pSubdomainDiscovery || subDiscoveryPromise)
+        ? (async () => {
+            try {
+              const remainingBudget = Math.max(0, maxCrawlTimeMs - (Date.now() - startTime));
+              if (remainingBudget <= 800) return [];
+              const lateHarvest = await Promise.race([
+                (pSubdomainDiscovery || subDiscoveryPromise),
+                new Promise((resolve) => setTimeout(() => resolve([]), remainingBudget))
+              ]);
+              return Array.isArray(lateHarvest) ? lateHarvest : [];
+            } catch (_lateErr) {
+              return [];
+            }
+          })()
+        : Promise.resolve([]);
       try {
-        if (pLegalDocuments) {
-          const elapsed = Date.now() - startTime;
-          const waitBudget = isServerless ? Math.min(24000, Math.max(6000, maxCrawlTimeMs - elapsed)) : Math.min(24000, Math.max(8000, maxCrawlTimeMs - elapsed));
-          legalDocuments = await Promise.race([
-            pLegalDocuments,
-            new Promise((resolve) => setTimeout(() => resolve(null), waitBudget))
-          ]);
+        const pLegalTask = pLegalDocuments
+          ? (() => {
+              const elapsed = Date.now() - startTime;
+              const waitBudget = isServerless ? Math.min(14000, Math.max(5000, maxCrawlTimeMs - elapsed)) : Math.min(20000, Math.max(6000, maxCrawlTimeMs - elapsed));
+              return Promise.race([
+                pLegalDocuments,
+                new Promise((resolve) => setTimeout(() => resolve(null), waitBudget))
+              ]);
+            })()
+          : Promise.resolve(null);
+        const [resolvedLegal, lateHarvest] = await Promise.all([pLegalTask, pLateHarvestTask]);
+        legalDocuments = resolvedLegal;
+        if (Array.isArray(lateHarvest) && lateHarvest.length > 0) {
+          const lateStatusMap = lateHarvest.statusMap || {};
+          const subSeen = new Set(discoveredSubdomainsList);
+          for (const s of lateHarvest) {
+            const cs = SubdomainScanner.canonicalize(s);
+            if (cs) {
+              if (!subSeen.has(cs)) {
+                subSeen.add(cs);
+                discoveredSubdomainsList.push(cs);
+              }
+              const isLive = lateStatusMap[cs] ? lateStatusMap[cs] === 'live' : (lateHarvest.liveSubdomains ? lateHarvest.liveSubdomains.includes(cs) : true);
+              if (isLive) {
+                liveSubdomainsSet.add(cs);
+              } else {
+                historicalSubdomainsSet.add(cs);
+              }
+            }
+          }
         }
         if (!legalDocuments) {
           legalDocuments = { hasLegalDocuments: false, privacyPolicy: null, termsOfService: null, policies: [], policiesCount: 0, policyHubUrls: [] };
@@ -3325,7 +3364,7 @@ class UniversalApiCrawler {
 
             if (hasNewSignal) {
               const elapsed = Date.now() - startTime;
-              const suppWait = isServerless ? Math.min(9000, Math.max(3000, maxCrawlTimeMs - elapsed)) : Math.min(14000, Math.max(4000, maxCrawlTimeMs - elapsed));
+              const suppWait = isServerless ? Math.min(8000, Math.max(3000, maxCrawlTimeMs - elapsed)) : Math.min(14000, Math.max(4000, maxCrawlTimeMs - elapsed));
               const supplemental = await Promise.race([
                 this.discoverLegalDocuments({
                   html,
@@ -3376,38 +3415,6 @@ class UniversalApiCrawler {
           policiesCount: 0,
           policyHubUrls: []
         };
-      }
-
-      // Safety Net: If background subdomain discovery is still resolving, grant remaining budget to complete
-      if (pSubdomainDiscovery || subDiscoveryPromise) {
-        try {
-          const remainingBudget = Math.max(0, maxCrawlTimeMs - (Date.now() - startTime));
-          if (remainingBudget > 800) {
-            const lateHarvest = await Promise.race([
-              (pSubdomainDiscovery || subDiscoveryPromise),
-              new Promise((resolve) => setTimeout(() => resolve([]), remainingBudget))
-            ]);
-            if (Array.isArray(lateHarvest)) {
-              const lateStatusMap = lateHarvest.statusMap || {};
-              const subSeen = new Set(discoveredSubdomainsList);
-              for (const s of lateHarvest) {
-                const cs = SubdomainScanner.canonicalize(s);
-                if (cs) {
-                  if (!subSeen.has(cs)) {
-                    subSeen.add(cs);
-                    discoveredSubdomainsList.push(cs);
-                  }
-                  const isLive = lateStatusMap[cs] ? lateStatusMap[cs] === 'live' : (lateHarvest.liveSubdomains ? lateHarvest.liveSubdomains.includes(cs) : true);
-                  if (isLive) {
-                    liveSubdomainsSet.add(cs);
-                  } else {
-                    historicalSubdomainsSet.add(cs);
-                  }
-                }
-              }
-            }
-          }
-        } catch (_lateErr) { }
       }
 
       // Guaranteed Preservation: Deterministically merge with perimeter cache so live assets never drop across rescans
