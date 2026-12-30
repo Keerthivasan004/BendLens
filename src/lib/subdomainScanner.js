@@ -50,7 +50,8 @@ function extractTxtFilesFromZipBuffer(buf, preferredFilename = '') {
     const localHdrOffset = buf.readUInt32LE(ptr + 42);
     const fname = buf.subarray(ptr + 46, ptr + 46 + fnameLen).toString('utf8');
     ptr += 46 + fnameLen + extraLen + commentLen;
-    if (fname.toLowerCase().endsWith('.txt') && compSize > 0 && compSize < 30 * 1024 * 1024) {
+    const maxTxtBytes = isServerlessEnv ? 30 * 1024 * 1024 : 120 * 1024 * 1024;
+    if (fname.toLowerCase().endsWith('.txt') && compSize > 0 && compSize < maxTxtBytes) {
       entries.push({ fname, compMethod, compSize, localHdrOffset });
     }
   }
@@ -181,7 +182,10 @@ function queryDoH(name, type = 'A', timeoutMs = 1800, provider = 'cloudflare') {
   });
 }
 
-const PERIMETER_CACHE_FILE = path.join(os.tmpdir(), '.bendlens_perimeter_cache.json');
+const LEGACY_PERIMETER_CACHE_FILE = path.join(os.tmpdir(), '.bendlens_perimeter_cache.json');
+const PERIMETER_CACHE_FILE = isServerlessEnv
+  ? LEGACY_PERIMETER_CACHE_FILE
+  : path.join(os.homedir(), '.bendlens', 'perimeter_cache.json');
 
 function sanitizeCandidateHost(item) {
   if (!item || typeof item !== 'string') return null;
@@ -202,8 +206,11 @@ function loadDiskPerimeterCache() {
   const allCandidatesCache = new Map();
 
   try {
-    if (fs.existsSync(PERIMETER_CACHE_FILE)) {
-      const data = JSON.parse(fs.readFileSync(PERIMETER_CACHE_FILE, 'utf8'));
+    const readPath = fs.existsSync(PERIMETER_CACHE_FILE)
+      ? PERIMETER_CACHE_FILE
+      : (fs.existsSync(LEGACY_PERIMETER_CACHE_FILE) ? LEGACY_PERIMETER_CACHE_FILE : null);
+    if (readPath) {
+      const data = JSON.parse(fs.readFileSync(readPath, 'utf8'));
       if (data && typeof data === 'object') {
         for (const [k, v] of Object.entries(data)) {
           const liveSet = new Set();
@@ -283,7 +290,13 @@ function saveDiskPerimeterCache(perimeterCache, historicalCache = null, allCandi
         all: Array.from(allSet)
       };
     }
-    fs.writeFileSync(PERIMETER_CACHE_FILE, JSON.stringify(obj, null, 2), 'utf8');
+    const cacheDir = path.dirname(PERIMETER_CACHE_FILE);
+    if (!fs.existsSync(cacheDir)) {
+      fs.mkdirSync(cacheDir, { recursive: true });
+    }
+    const tmpFile = `${PERIMETER_CACHE_FILE}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpFile, JSON.stringify(obj), 'utf8');
+    fs.renameSync(tmpFile, PERIMETER_CACHE_FILE);
   } catch (_err) { }
 }
 
@@ -673,15 +686,22 @@ class SubdomainScanner {
     // to harvest mega-domain perimeters (1,900 - 16,000+ subdomains) without triggering 429 bursts.
     // Dynamically extend budget ONLY when actively streaming a mega-domain (>= 500 unique hits) so small domains stay fast.
     const shouldFetchMore = (Array.isArray(page1Items) && page1Items.length >= 100);
-    const candidateBatches = shouldFetchMore
-      ? (sawRateLimit
-        ? [[2, 3], [4, 5], [6, 7], [8, 9], [10, 11], [12, 13], [14, 15], [16, 17], [18, 19], [20, 21], [22, 23], [24, 25], [26, 27], [28, 29], [30]]
-        : [[2, 3, 4], [5, 6, 7], [8, 9, 10], [11, 12, 13], [14, 15, 16], [17, 18, 19], [20, 21, 22], [23, 24, 25], [26, 27, 28], [29, 30]])
-      : [[2]];
+    const maxPages = isServerlessEnv ? 30 : 60;
+    const step = sawRateLimit ? 2 : 3;
+    const candidateBatches = [];
+    if (shouldFetchMore) {
+      for (let p = 2; p <= maxPages; p += step) {
+        const b = [];
+        for (let k = 0; k < step && p + k <= maxPages; k++) b.push(p + k);
+        candidateBatches.push(b);
+      }
+    } else {
+      candidateBatches.push([2]);
+    }
     let consecutiveEmptyBatches = 0;
     for (const batch of candidateBatches) {
       if (discovered.size >= 500) {
-        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 14000 : 20000);
+        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 14000 : 28000);
       }
       if (effectiveBudget - (Date.now() - startTime) < 1200) break;
       const beforeSize = discovered.size;
@@ -810,10 +830,11 @@ class SubdomainScanner {
           signal: AbortSignal.timeout(rem)
         });
         if (!zRes.ok) continue;
+        const maxZipBytes = isServerlessEnv ? 25 * 1024 * 1024 : 100 * 1024 * 1024;
         const contentLen = Number(zRes.headers.get('content-length') || 0);
-        if (contentLen > 25 * 1024 * 1024) continue;
+        if (contentLen > maxZipBytes) continue;
         const buf = Buffer.from(await zRes.arrayBuffer());
-        if (buf.length > 25 * 1024 * 1024) continue;
+        if (buf.length > maxZipBytes) continue;
         const texts = extractTxtFilesFromZipBuffer(buf, `${apexLower}.txt`);
         for (const text of texts) {
           const lines = text.split(/\r?\n/);
@@ -825,7 +846,7 @@ class SubdomainScanner {
             }
           }
         }
-        if (discovered.size >= 100) break;
+        if (isServerlessEnv && discovered.size >= 100) break;
       }
 
       return Array.from(discovered);
@@ -870,6 +891,14 @@ class SubdomainScanner {
         deeperPages.map((p) => fetchJson(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(apexDomain)}/url_list?limit=500&page=${p}`))
       );
       urlListResults.push(...deeperResults);
+      const lastDeeper = deeperResults[deeperResults.length - 1];
+      if (!isServerlessEnv && lastDeeper && Array.isArray(lastDeeper.url_list) && lastDeeper.url_list.length >= 450 && lastDeeper.has_next !== false) {
+        const extraPages = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+        const extraResults = await Promise.all(
+          extraPages.map((p) => fetchJson(`https://otx.alienvault.com/api/v1/indicators/domain/${encodeURIComponent(apexDomain)}/url_list?limit=500&page=${p}`))
+        );
+        urlListResults.push(...extraResults);
+      }
     }
 
     for (const urlListData of urlListResults) {
@@ -1921,11 +1950,11 @@ class SubdomainScanner {
     const concurrency = useDoH
       ? (isMegaDomain ? (isServerlessEnv ? 55 : 48) : (isServerlessEnv ? 30 : 24))
       : (isUltraMegaDomain
-        ? (isServerlessEnv ? 220 : 180)
+        ? (isServerlessEnv ? 220 : 240)
         : (isServerlessEnv
           ? Math.min(profile.dnsLookupConcurrency || 200, 220)
-          : Math.min(profile.dnsLookupConcurrency || 120, 140)));
-    const candidateLimit = Math.max(profile.subdomainCandidateLimit || maxCandidates, 40000);
+          : Math.min(profile.dnsLookupConcurrency || 180, 220)));
+    const candidateLimit = Math.max(profile.subdomainCandidateLimit || maxCandidates, isServerlessEnv ? 40000 : 250000);
 
     const previouslyVerifiedLive = SubdomainScanner.perimeterCache?.get(apexDomain) || new Set();
     const hasLargeVerifiedCache = previouslyVerifiedLive.size >= 50;
@@ -1983,7 +2012,7 @@ class SubdomainScanner {
     let index = 0;
     // Calibrated DNS timeout (600-1200ms) with cross-resolver retry so live subdomains never get falsely marked historical
     const candidateTimeout = Math.min(1200, Math.max(600, profile.candidateTimeout || 900));
-    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? (isServerlessEnv ? 15000 : 22000) : (useDoH ? 14000 : 18000));
+    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? (isServerlessEnv ? 15000 : 40000) : (useDoH ? 14000 : 18000));
     const timedOutCandidates = [];
 
     async function worker() {
@@ -2254,7 +2283,9 @@ class SubdomainScanner {
         pFastHarvest,
         pChaos.then(() => (candidateSet.size >= 5000 ? new Promise((r) => setTimeout(r, 4000)) : pFastHarvest))
       ]);
-      const slowWaitMs = candidateSet.size >= 5000 ? 1500 : (profile.isServerless ? 12000 : 16000);
+      const slowWaitMs = candidateSet.size >= 5000
+        ? (profile.isServerless ? 1500 : 8000)
+        : (profile.isServerless ? 12000 : 20000);
       await Promise.race([
         pAllPassive,
         new Promise((resolve) => setTimeout(resolve, slowWaitMs))

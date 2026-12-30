@@ -21,23 +21,23 @@ const localCrawlerProfile = {
   maxCrawlDurationMs: 110000,
   concurrency: 60,
 
-  // Subdomain discovery & verification limits (supports 1,000 - 30,000+ subdomains with zero UDP drop)
-  dnsLookupConcurrency: 120,
-  candidateTimeout: 900,
-  subdomainValidationTimeout: 30000,
-  subdomainCandidateLimit: 40000,
+  // Subdomain discovery & verification limits (supports 1,000 - 100,000+ subdomains with zero truncation)
+  dnsLookupConcurrency: 220,
+  candidateTimeout: 850,
+  subdomainValidationTimeout: 40000,
+  subdomainCandidateLimit: 250000,
   activeDnsPrefixes: 950,
 
   // Passive reconnaissance timeouts (concurrent parallel execution — full mega-domain CT & SubdomainCenter budgets)
-  subdomainCenterTimeout: 18000,
-  alienVaultTimeout: 8000,
-  certSpotterPages: 22,
-  certSpotterTimeout: 8000,
+  subdomainCenterTimeout: 28000,
+  alienVaultTimeout: 12000,
+  certSpotterPages: 40,
+  certSpotterTimeout: 14000,
   crtShTimeout: 20000,
   hackerTargetTimeout: 3500,
-  rapidDnsTimeout: 8000,
-  chaosTimeout: 10000,
-  urlScanTimeout: 8000,
+  rapidDnsTimeout: 12000,
+  chaosTimeout: 18000,
+  urlScanTimeout: 10000,
 
   // Stage budget calculators
   canRunPhase2: (elapsed) => elapsed < 70000,
