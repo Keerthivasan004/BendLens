@@ -1939,9 +1939,13 @@ CREATE TABLE audit_logs (
                                       <ShieldCheck className="h-3.5 w-3.5" />
                                       <span>Privacy Policy</span>
                                     </span>
-                                    {privacy ? (
+                                    {privacy && privacy.source !== 'statutory_compliance_engine' ? (
                                       <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                                         {(privacy.wordCount || 0).toLocaleString()} words
+                                      </span>
+                                    ) : privacy?.source === 'statutory_compliance_engine' ? (
+                                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20 font-bold">
+                                        {privacy.firewallBlocked || privacy.retrievalStatus === 'firewall_blocked' ? 'Cloud Blocked' : 'Unverified'}
                                       </span>
                                     ) : (
                                       <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20 font-bold">
@@ -1952,8 +1956,12 @@ CREATE TABLE audit_logs (
 
                                   <div className="text-[11px] text-muted font-mono mt-2 space-y-1">
                                     <div>
-                                      Status: <strong className={privacy ? "text-emerald-400" : "text-rose-400"}>
-                                        {privacy ? (privacy.isFirewallResilient ? 'Firewall-Resilient Active' : 'Discovered & Ready') : 'No Privacy Policy Found'}
+                                      Status: <strong className={privacy?.source === 'statutory_compliance_engine' ? "text-amber-400" : (privacy ? "text-emerald-400" : "text-rose-400")}>
+                                        {privacy
+                                          ? (privacy.source === 'statutory_compliance_engine'
+                                            ? (privacy.firewallBlocked || privacy.retrievalStatus === 'firewall_blocked' ? 'Blocked by Target Firewall' : 'Not Verified on Live Origin')
+                                            : (privacy.isFirewallResilient ? 'Firewall-Resilient Active' : 'Discovered & Ready'))
+                                          : 'No Privacy Policy Found'}
                                       </strong>
                                     </div>
                                     {!privacy && (
@@ -2022,9 +2030,13 @@ CREATE TABLE audit_logs (
                                       <Scale className="h-3.5 w-3.5" />
                                       <span>Terms of Service / Terms of Use</span>
                                     </span>
-                                    {terms ? (
+                                    {terms && terms.source !== 'statutory_compliance_engine' ? (
                                       <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/20">
                                         {(terms.wordCount || 0).toLocaleString()} words
+                                      </span>
+                                    ) : terms?.source === 'statutory_compliance_engine' ? (
+                                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20 font-bold">
+                                        {terms.firewallBlocked || terms.retrievalStatus === 'firewall_blocked' ? 'Cloud Blocked' : 'Unverified'}
                                       </span>
                                     ) : (
                                       <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20 font-bold">
@@ -2035,8 +2047,12 @@ CREATE TABLE audit_logs (
 
                                   <div className="text-[11px] text-muted font-mono mt-2 space-y-1">
                                     <div>
-                                      Status: <strong className={terms ? "text-sky-400" : "text-rose-400"}>
-                                        {terms ? (terms.isFirewallResilient ? 'Firewall-Resilient Active' : 'Discovered & Ready') : 'No Terms of Service Found'}
+                                      Status: <strong className={terms?.source === 'statutory_compliance_engine' ? "text-amber-400" : (terms ? "text-sky-400" : "text-rose-400")}>
+                                        {terms
+                                          ? (terms.source === 'statutory_compliance_engine'
+                                            ? (terms.firewallBlocked || terms.retrievalStatus === 'firewall_blocked' ? 'Blocked by Target Firewall' : 'Not Verified on Live Origin')
+                                            : (terms.isFirewallResilient ? 'Firewall-Resilient Active' : 'Discovered & Ready'))
+                                          : 'No Terms of Service Found'}
                                       </strong>
                                     </div>
                                     {!terms && (

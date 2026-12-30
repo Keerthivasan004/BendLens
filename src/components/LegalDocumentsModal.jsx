@@ -455,40 +455,70 @@ export default function LegalDocumentsModal({
       };
     };
 
-    const probeDoc = async (paths, fallbackTitle, docType) => {
+    const probeUrlDirect = async (docUrl, fallbackTitle, docType) => {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 6500);
+        const r = await fetch(`https://r.jina.ai/${docUrl}`, {
+          headers: { 'Accept': 'text/plain, text/markdown' },
+          signal: ctrl.signal
+        });
+        clearTimeout(t);
+        if (!r.ok) {
+          return { status: r.status === 429 ? 'rate_limited' : 'error', doc: null };
+        }
+        const text = await r.text();
+        if (/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) || /target url returned error 403/i.test(text)) {
+          return { status: 'denied', doc: null };
+        }
+        const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
+        return { status: parsed ? 'ok' : 'miss', doc: parsed };
+      } catch {
+        return { status: 'error', doc: null };
+      }
+    };
+
+    const probeDoc = async (discoveredUrls, paths, fallbackTitle, docType) => {
+      // 1. Always try real discovered policy URLs from the crawl first (zero guesswork)
+      const uniqueDiscovered = Array.from(new Set((discoveredUrls || []).filter(Boolean)));
+      for (const dUrl of uniqueDiscovered.slice(0, 3)) {
+        const res = await probeUrlDirect(dUrl, fallbackTitle, docType);
+        if (res.doc) return res.doc;
+        if (res.status === 'rate_limited') return null;
+      }
+
+      // 2. Fallback to top canonical paths (fail fast after 2 consecutive firewall denials on the same host)
       for (const baseOrigin of origins) {
         let accessDeniedCount = 0;
         for (const p of paths) {
           const docUrl = `${baseOrigin}${p}`;
-          try {
-            const ctrl = new AbortController();
-            const t = setTimeout(() => ctrl.abort(), 7000);
-            const r = await fetch(`https://r.jina.ai/${docUrl}`, {
-              headers: { 'Accept': 'text/plain, text/markdown' },
-              signal: ctrl.signal
-            });
-            clearTimeout(t);
-            if (!r.ok) {
-              if (r.status === 429) return null;
-              continue;
-            }
-            const text = await r.text();
-            if (/title:\s*(?:access denied|access restricted|just a moment)/i.test(text)) {
-              accessDeniedCount++;
-              // If bare/www host denies 3 consecutive paths, switch immediately to the alternate origin
-              if (accessDeniedCount >= 3 && origins.length > 1) break;
-              continue;
-            }
-            const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
-            if (parsed) return parsed;
-          } catch { }
+          if (uniqueDiscovered.includes(docUrl)) continue;
+          const res = await probeUrlDirect(docUrl, fallbackTitle, docType);
+          if (res.doc) return res.doc;
+          if (res.status === 'rate_limited') return null;
+          if (res.status === 'denied') {
+            accessDeniedCount++;
+            if (accessDeniedCount >= 2) break;
+          }
         }
       }
       return null;
     };
 
+    const knownPolicies = Array.isArray(liveDocs?.policies) ? liveDocs.policies : (Array.isArray(legalDocuments?.policies) ? legalDocuments.policies : []);
+    const discoveredPrivacyCandidates = [
+      liveDocs?.discoveredPrivacyUrl || legalDocuments?.discoveredPrivacyUrl,
+      liveDocs?.privacyPolicy?.discoveredUrl || legalDocuments?.privacyPolicy?.discoveredUrl,
+      ...knownPolicies.filter(p => p?.docType === 'privacy' && p?.url).map(p => p.url)
+    ];
+    const discoveredTermsCandidates = [
+      liveDocs?.discoveredTermsUrl || legalDocuments?.discoveredTermsUrl,
+      liveDocs?.termsOfService?.discoveredUrl || legalDocuments?.termsOfService?.discoveredUrl,
+      ...knownPolicies.filter(p => p?.docType === 'terms' && p?.url && !/loyalty|career|candidate/i.test(p.url)).map(p => p.url)
+    ];
+
     const [pDoc, tDoc] = await Promise.all([
-      needPrivacy ? probeDoc([
+      needPrivacy ? probeDoc(discoveredPrivacyCandidates, [
         '/privacy-policy/',
         '/privacy/',
         '/information/privacy.html',
@@ -500,13 +530,12 @@ export default function LegalDocumentsModal({
         '/us/english/information/privacy-policy/',
         '/en/legal/privacy-policy'
       ], `Privacy Policy - ${cleanHost}`, 'privacy') : null,
-      needTerms ? probeDoc([
+      needTerms ? probeDoc(discoveredTermsCandidates, [
         '/terms/',
         '/terms-of-service/',
         '/terms-of-use/',
         '/terms-and-conditions/',
         '/information/terms-and-conditions.html',
-        '/loyalty/terms-and-conditions.html',
         '/legal/user-agreement/',
         '/legal/terms-of-service',
         '/legal/terms-and-conditions',
@@ -1075,7 +1104,7 @@ export default function LegalDocumentsModal({
               {currentDoc.source === 'statutory_compliance_engine' ? (
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 border border-amber-500/30 flex items-center gap-1">
                   <AlertCircle className="h-3 w-3 text-amber-400" />
-                  <span>Statutory Baseline (No Published Page Found)</span>
+                  <span>{currentDoc.firewallBlocked || currentDoc.retrievalStatus === 'firewall_blocked' ? 'Cloud Fetch Blocked · Unverified' : 'Not Published · Reference Available'}</span>
                 </span>
               ) : currentDoc.isFirewallResilient ? (
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
@@ -1771,6 +1800,17 @@ function renderInlineWithHighlights(text, searchQuery = '', targetUrl = '', clea
  */
 function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost, targetUrl, activeTab = 'privacy', onProbeLive = null, isLoading = false }) {
   const isStatutoryDoc = currentDoc?.source === 'statutory_compliance_engine';
+  const [showReferenceTemplate, setShowReferenceTemplate] = useState(false);
+  useEffect(() => {
+    setShowReferenceTemplate(false);
+  }, [activeTab, targetUrl]);
+  const isFirewallBlocked = Boolean(currentDoc?.firewallBlocked || currentDoc?.retrievalStatus === 'firewall_blocked');
+  const discoveredOfficialUrl = (() => {
+    const raw = currentDoc?.discoveredUrl;
+    if (!raw || typeof raw !== 'string') return null;
+    if (/^https?:\/\//i.test(raw) && !raw.includes('/#')) return raw;
+    return null;
+  })();
   const sanitizedContent = useMemo(() => {
     return sanitizeLegalMarkdown(content, cleanHost, targetUrl, currentDoc?.url);
   }, [content, cleanHost, targetUrl, currentDoc?.url]);
@@ -1903,32 +1943,87 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
     <div className="space-y-6 max-w-4xl mx-auto">
       {/* Target Website Authenticity Banner */}
       {isStatutoryDoc ? (
-        <div className="p-4 sm:p-5 rounded-2xl bg-amber-500/10 border border-amber-500/30 shadow-xs flex items-center justify-between gap-4 flex-wrap">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 shrink-0">
-              <AlertCircle className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold font-mono text-amber-400 uppercase tracking-wider">
-                  Statutory Baseline Policy (Generated Fallback)
-                </span>
+        <div className="p-6 sm:p-8 rounded-3xl bg-surface-card border border-amber-500/30 shadow-md space-y-5">
+          <div className="flex items-start justify-between gap-4 flex-wrap">
+            <div className="flex items-start gap-3.5 max-w-2xl">
+              <div className="p-3 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-400 shrink-0">
+                <AlertCircle className="h-6 w-6" />
               </div>
-              <p className="text-xs text-muted mt-0.5">
-                Could not retrieve a live {activeTab === 'terms' ? 'Terms of Service' : 'Privacy Policy'} page from <strong className="text-foreground font-mono">{cleanHost}</strong> from this server (the site may not publish one or its CDN/firewall blocked cloud server requests); displaying a statutory compliance baseline derived from extracted domain metadata. Running BendLens locally fetches directly from your network.
-              </p>
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-bold font-mono text-amber-400 uppercase tracking-wider">
+                    {isFirewallBlocked
+                      ? 'Live Policy Blocked by Target Website Firewall'
+                      : 'Live Policy Not Automatically Detected'}
+                  </span>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-surface-raised border border-border text-muted">
+                    Zero-Hallucination Guard Active
+                  </span>
+                </div>
+                <p className="text-xs sm:text-sm text-foreground leading-relaxed">
+                  {isFirewallBlocked ? (
+                    <>
+                      <strong className="font-mono">{cleanHost}</strong>&apos;s CDN/WAF firewall blocked automated cloud-server requests for its live{' '}
+                      <strong>{activeTab === 'terms' ? 'Terms of Service' : 'Privacy Policy'}</strong>. BendLens{' '}
+                      <strong>never fabricates or substitutes</strong> fake legal text as a website&apos;s official policy.
+                    </>
+                  ) : (
+                    <>
+                      BendLens could not verify a published{' '}
+                      <strong>{activeTab === 'terms' ? 'Terms of Service' : 'Privacy Policy'}</strong> on{' '}
+                      <strong className="font-mono">{cleanHost}</strong>. To preserve audit integrity, BendLens will not present a generated template as the website&apos;s official policy.
+                    </>
+                  )}
+                </p>
+                <p className="text-xs text-muted leading-relaxed">
+                  Running <strong>BendLens locally / Desktop App</strong> fetches directly from your network and retrieves the live verbatim policy whenever the site permits standard browser access.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              {discoveredOfficialUrl && (
+                <a
+                  href={discoveredOfficialUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3.5 py-2 rounded-xl text-xs font-medium text-emerald-500 dark:text-emerald-300 hover:bg-emerald-500/20 bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-1.5 transition-all"
+                >
+                  <span>Open Official Page</span>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
+              {onProbeLive && (
+                <button
+                  type="button"
+                  onClick={onProbeLive}
+                  disabled={isLoading}
+                  className="px-3.5 py-2 rounded-xl text-xs font-medium text-amber-400 hover:bg-amber-500/20 bg-amber-500/10 border border-amber-500/30 flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                  <span>Retry Live Probe</span>
+                </button>
+              )}
             </div>
           </div>
-          {onProbeLive && (
+
+          <div className="pt-4 border-t border-border/80 flex items-center justify-between gap-3 flex-wrap">
+            <span className="text-[11px] font-mono text-muted">
+              Need a generic DPDP / GDPR compliance starter template instead?
+            </span>
             <button
               type="button"
-              onClick={onProbeLive}
-              disabled={isLoading}
-              className="px-3 py-1.5 rounded-xl text-xs font-medium text-amber-400 hover:bg-amber-500/20 bg-amber-500/10 border border-amber-500/30 flex items-center gap-1.5 transition-all cursor-pointer"
+              onClick={() => setShowReferenceTemplate(v => !v)}
+              className="px-3 py-1.5 rounded-lg text-[11px] font-mono font-medium text-foreground bg-surface-raised hover:bg-surface border border-border transition-colors cursor-pointer"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>Probe Origin Live</span>
+              {showReferenceTemplate ? 'Hide Reference Template' : 'View Optional Reference Template'}
             </button>
+          </div>
+
+          {showReferenceTemplate && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] font-mono text-amber-400">
+              REFERENCE TEMPLATE ONLY — The text below is a generic statutory baseline and was NOT extracted from {cleanHost}.
+            </div>
           )}
         </div>
       ) : (
@@ -1964,7 +2059,8 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
         </div>
       )}
 
-      {/* Styled Website Article Canvas */}
+      {/* Styled Website Article Canvas (hidden for statutory fallbacks unless explicitly toggled) */}
+      {(!isStatutoryDoc || showReferenceTemplate) && (
       <article className="p-6 sm:p-10 lg:p-12 rounded-3xl bg-surface-card border border-border shadow-md font-sans text-foreground selection:bg-brand/20">
         {blocks.map((block, idx) => {
           switch (block.type) {
@@ -2084,6 +2180,7 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
           }
         })}
       </article>
+      )}
 
       {/* Audit Footnote */}
       <div className="p-4 rounded-xl bg-surface border border-border flex items-center justify-between gap-3 text-xs font-mono text-muted flex-wrap">
@@ -2091,7 +2188,7 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
           {isStatutoryDoc ? (
             <>
               <AlertCircle className="h-4 w-4 text-amber-400" />
-              <span>Statutory Baseline Generated Locally ({cleanHost})</span>
+              <span>{isFirewallBlocked ? `Live Policy Blocked by ${cleanHost} Firewall` : `No Verified Live Policy Found (${cleanHost})`}</span>
             </>
           ) : (
             <>
@@ -2101,7 +2198,7 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
           )}
         </div>
         <div>
-          <span>{isStatutoryDoc ? 'Status: Statutory Compliance Baseline' : 'Document Checksum: Verified Exact Match'}</span>
+          <span>{isStatutoryDoc ? 'Zero-Hallucination Policy: Unverified' : 'Document Checksum: Verified Exact Match'}</span>
         </div>
       </div>
     </div>

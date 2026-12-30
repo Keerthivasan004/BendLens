@@ -3313,7 +3313,7 @@ class UniversalApiCrawler {
         const pLegalTask = pLegalDocuments
           ? (() => {
               const elapsed = Date.now() - startTime;
-              const waitBudget = isServerless ? Math.min(14000, Math.max(5000, maxCrawlTimeMs - elapsed)) : Math.min(20000, Math.max(6000, maxCrawlTimeMs - elapsed));
+              const waitBudget = isServerless ? Math.min(20000, Math.max(6000, maxCrawlTimeMs - elapsed)) : Math.min(22000, Math.max(6000, maxCrawlTimeMs - elapsed));
               return Promise.race([
                 pLegalDocuments,
                 new Promise((resolve) => setTimeout(() => resolve(null), waitBudget))
@@ -3387,6 +3387,19 @@ class UniversalApiCrawler {
                 }
                 if (needsSupplementalTerms && supplemental.termsOfService) {
                   legalDocuments.termsOfService = supplemental.termsOfService;
+                }
+                if (supplemental.firewallBlocked) legalDocuments.firewallBlocked = true;
+                if (needsSupplementalPrivacy && supplemental.privacyRetrievalStatus) {
+                  legalDocuments.privacyRetrievalStatus = supplemental.privacyRetrievalStatus;
+                }
+                if (needsSupplementalTerms && supplemental.termsRetrievalStatus) {
+                  legalDocuments.termsRetrievalStatus = supplemental.termsRetrievalStatus;
+                }
+                if (!legalDocuments.discoveredPrivacyUrl && supplemental.discoveredPrivacyUrl) {
+                  legalDocuments.discoveredPrivacyUrl = supplemental.discoveredPrivacyUrl;
+                }
+                if (!legalDocuments.discoveredTermsUrl && supplemental.discoveredTermsUrl) {
+                  legalDocuments.discoveredTermsUrl = supplemental.discoveredTermsUrl;
                 }
                 if (Array.isArray(supplemental.policies) && supplemental.policies.length > (legalDocuments.policies?.length || 0)) {
                   legalDocuments.policies = supplemental.policies;
@@ -8599,6 +8612,7 @@ class UniversalApiCrawler {
       const wafBypassAttemptsByHost = new Map();
       const wafTimeoutFailsByHost = new Map();
       const spaShellHitsByHost = new Map();
+      let sawFirewallBlock = false;
       let relayRateLimited = false;
       let specDeadlineMs = Infinity;
       let activeRelayCount = 0;
@@ -8673,7 +8687,11 @@ class UniversalApiCrawler {
               r = cleanRetry;
             }
           }
+          if (r && (r.status === 201 || r.status === 403 || r.status === 429 || r.status === 503 || (r.ok && this.isFirewallBlocked(r)))) {
+            sawFirewallBlock = true;
+          }
           if (r && r.status === 0 && uHost) {
+            sawFirewallBlock = true;
             wafTimeoutFailsByHost.set(uHost, (wafTimeoutFailsByHost.get(uHost) || 0) + 1);
           }
           const lowerText = (r?.text || '').toLowerCase();
@@ -8765,13 +8783,35 @@ class UniversalApiCrawler {
 
               if (meta && meta.wordCount >= 80 && !this.isCssContent(meta.content)) {
                 // Substantive Deep Policy Resolution:
-                // If candidate is a Hub, Index, or Overview page (e.g. /privacy or /web-statements/privacy or /disclaimer),
-                // inspect its internal first-party links for dedicated, comprehensive policy documents
-                if (r.text) {
+                // Only inspect sub-links when the current page appears to be a thin hub/overview page,
+                // never replacing an already-substantive canonical legal document with a loyalty/promo/career page
+                // and never re-fetching tracking-parameter variants (?linkNav=...) of the same page.
+                const normKeyForSub = (rawUrl) => {
+                  const cleaned = stripLegalTrackingParams(rawUrl);
+                  try {
+                    const uo = new URL(cleaned);
+                    return `${uo.hostname.toLowerCase().replace(/^www\./, '')}${uo.pathname.replace(/\/+$/, '').toLowerCase()}${uo.search.toLowerCase()}`;
+                  } catch {
+                    return cleaned.replace(/\/+$/, '').toLowerCase();
+                  }
+                };
+                const currTitleLower = (meta.title || '').toLowerCase();
+                const currHasLegalTitle = /\b(?:privacy|terms|condition|agreement|policy|disclaimer|carriage)\b/i.test(currTitleLower);
+                const currPathLower = (() => { try { return new URL(r.finalUrl || u).pathname.toLowerCase(); } catch { return ''; } })();
+                const isAlreadySubstantivePrimary = Boolean(
+                  currHasLegalTitle && (
+                    meta.wordCount >= 1000 ||
+                    (meta.wordCount >= 500 && /(?:privacy|terms|legal|policy|condition)/i.test(currPathLower))
+                  )
+                );
+                if (r.text && !isAlreadySubstantivePrimary) {
                   try {
                     const deepRegex = /<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
                     let dm;
                     const subCandidates = [];
+                    const currentSubKey = normKeyForSub(r.finalUrl || u);
+                    const seenSubKeys = new Set([currentSubKey]);
+                    const secondaryProgramRx = /\/(?:loyalty|careers?|candidate|program|reward|miles|membership|affiliate|partner|developer|promo|campaign|investor|blog|news|press|contest|offer|event)\b/i;
                     while ((dm = deepRegex.exec(r.text)) !== null) {
                       const dHref = this.decodeHtmlEntities(dm[1] || '');
                       const dText = dm[2].replace(/<[^>]+>/g, '').trim().toLowerCase();
@@ -8792,10 +8832,13 @@ class UniversalApiCrawler {
                           dText === 'website privacy notice'
                         ) {
                           try {
-                            const resolvedUrl = new URL(dHref, u).href;
+                            const resolvedUrl = stripLegalTrackingParams(new URL(dHref, u).href);
+                            const subKey = normKeyForSub(resolvedUrl);
+                            const subPath = new URL(resolvedUrl).pathname.toLowerCase();
                             const linkApex = this.getApexDomain(new URL(resolvedUrl).hostname);
                             const isTrustedShortener = dText === 'privacy statement' || dText === 'privacy policy';
-                            if ((linkApex === targetApex || isTrustedShortener) && resolvedUrl !== u && !subCandidates.includes(resolvedUrl)) {
+                            if ((linkApex === targetApex || isTrustedShortener) && !seenSubKeys.has(subKey) && !secondaryProgramRx.test(subPath)) {
+                              seenSubKeys.add(subKey);
                               const isMainOrigin = new URL(resolvedUrl).hostname === new URL(origin).hostname;
                               if (isMainOrigin) subCandidates.unshift(resolvedUrl);
                               else subCandidates.push(resolvedUrl);
@@ -8814,9 +8857,12 @@ class UniversalApiCrawler {
                           dText === 'disclaimer'
                         ) {
                           try {
-                            const resolvedUrl = new URL(dHref, u).href;
+                            const resolvedUrl = stripLegalTrackingParams(new URL(dHref, u).href);
+                            const subKey = normKeyForSub(resolvedUrl);
+                            const subPath = new URL(resolvedUrl).pathname.toLowerCase();
                             const linkApex = this.getApexDomain(new URL(resolvedUrl).hostname);
-                            if (linkApex === targetApex && resolvedUrl !== u && !subCandidates.includes(resolvedUrl)) {
+                            if (linkApex === targetApex && !seenSubKeys.has(subKey) && !secondaryProgramRx.test(subPath)) {
+                              seenSubKeys.add(subKey);
                               subCandidates.push(resolvedUrl);
                             }
                           } catch { }
@@ -8824,18 +8870,27 @@ class UniversalApiCrawler {
                       }
                     }
 
-                    for (const subUrl of subCandidates.slice(0, 3)) {
-                      const subRes = await this.safeFetch(subUrl, { timeout: 6000, customHeaders });
-                      if (subRes.ok && subRes.status === 200 && subRes.text && subRes.text.length > 500 && !this.isFirewallBlocked(subRes)) {
-                        const subFinalUrl = subRes.finalUrl || subUrl;
-                        const subMeta = this.extractLegalMetadata(subRes.text, defaultTitle, subFinalUrl);
-                        if (subMeta && subMeta.wordCount > meta.wordCount && !this.isCssContent(subMeta.content)) {
-                          meta = subMeta;
-                          u = subFinalUrl;
-                          meta.url = subFinalUrl;
-                          meta.hasCustomCanonicalUrl = true;
-                          meta.source = 'origin_deep_policy_live';
-                          break;
+                    const subToFetch = subCandidates.slice(0, 3);
+                    if (subToFetch.length > 0) {
+                      const subResults = await Promise.allSettled(
+                        subToFetch.map(subUrl => this.safeFetch(subUrl, { timeout: 3500, customHeaders }))
+                      );
+                      for (let si = 0; si < subResults.length; si++) {
+                        const sr = subResults[si];
+                        const subUrl = subToFetch[si];
+                        if (sr.status !== 'fulfilled') continue;
+                        const subRes = sr.value;
+                        if (subRes?.ok && subRes.status === 200 && subRes.text && subRes.text.length > 500 && !this.isFirewallBlocked(subRes)) {
+                          const subFinalUrl = subRes.finalUrl || subUrl;
+                          const subMeta = this.extractLegalMetadata(subRes.text, defaultTitle, subFinalUrl);
+                          if (subMeta && subMeta.wordCount > meta.wordCount && !this.isCssContent(subMeta.content)) {
+                            meta = subMeta;
+                            u = subFinalUrl;
+                            meta.url = subFinalUrl;
+                            meta.hasCustomCanonicalUrl = true;
+                            meta.source = 'origin_deep_policy_live';
+                            break;
+                          }
                         }
                       }
                     }
@@ -9126,14 +9181,16 @@ class UniversalApiCrawler {
           else if (lPath === '/terms-of-use' || lPath === '/terms-of-use/' || lPath === '/terms-and-conditions' || lPath === '/terms-and-conditions/') score += 115;
           else if (lPath === '/terms-conditions' || lPath === '/terms-conditions/' || lPath === '/legal/terms-of-service' || lPath === '/legal/terms-and-conditions' || lPath === '/legal/terms') score += 110;
           else if (lPath === '/tos' || lPath === '/tos/' || lPath === '/terms.html') score += 105;
-          else if (lPath === '/information/terms-and-conditions.html' || lPath === '/loyalty/terms-and-conditions.html' || lPath === '/terms/terms-of-use' || lPath === '/terms/terms-of-use/') score += 108;
+          else if (lPath === '/information/terms-and-conditions.html' || lPath === '/terms/terms-of-use' || lPath === '/terms/terms-of-use/') score += 118;
+          else if (lPath === '/loyalty/terms-and-conditions.html') score += 65;
           else if (lPath === '/legal/user-agreement' || lPath === '/legal/user_agreement' || lPath === '/legal/ssa' || lPath === '/legal/consumer') score += 95;
           if (l.includes('user_agreement') || l.includes('user-agreement')) score += 60;
           if (l.includes('site-policy/terms') || l.includes('site/terms')) score += 50;
-          if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('policies/terms') || l.includes('about/policies/terms') || l.includes('information/terms') || l.includes('loyalty/terms') || l.includes('terms-and-conditions.html') || l.includes('conditions-of-carriage')) score += 45;
+          if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('policies/terms') || l.includes('about/policies/terms') || l.includes('information/terms') || l.includes('terms-and-conditions.html') || l.includes('conditions-of-carriage')) score += 45;
           if (l.includes('terms-of-service') || l.includes('terms_of_service') || l.includes('terms-conditions') || l.includes('terms_conditions')) score += 40;
           if (l.endsWith('/terms') || l.endsWith('/terms/') || l.includes('terms_and_cond') || l.includes('terms-and-cond')) score += 35;
           if (l.includes('terms-and-conditions') || l.includes('terms_and_conditions') || l.includes('_terms') || l.includes('-terms')) score += 30;
+          if (l.includes('/loyalty/') || l.includes('/careers/') || l.includes('/candidate')) score -= 40;
           if (l.includes('_v2') || l.includes('-v2')) score += 10;
           if (l.includes('/terms/') || l.includes('/terms')) score += 25;
           if (l.includes('website-policy') || l.includes('disclaimer')) score += 15;
@@ -9161,19 +9218,97 @@ class UniversalApiCrawler {
         }
         return Array.from(bestByKey.values());
       };
+      const isFirstPartyOrBrandUrl = (u) => {
+        try {
+          const h = new URL(u).hostname.toLowerCase();
+          const a = this.getApexDomain(h);
+          if (targetApex && a === targetApex) return true;
+          if (targetBrandToken && targetBrandToken.length >= 4 && h.includes(targetBrandToken)) return true;
+          return false;
+        } catch {
+          return false;
+        }
+      };
+
+      const pickBestFromBatch = (validBatch) => {
+        if (!validBatch || validBatch.length === 0) return null;
+        return [...validBatch].sort((a, b) => {
+          const aFirstParty = isFirstPartyOrBrandUrl(a.url || '') ? 1 : 0;
+          const bFirstParty = isFirstPartyOrBrandUrl(b.url || '') ? 1 : 0;
+          if (aFirstParty !== bFirstParty) return bFirstParty - aFirstParty;
+          const aTitleGood = a.title && /\b(?:privacy|terms|policy|use|condition|agreement)\b/i.test(a.title);
+          const bTitleGood = b.title && /\b(?:privacy|terms|policy|use|condition|agreement)\b/i.test(b.title);
+          if (aTitleGood && !bTitleGood) return -1;
+          if (!aTitleGood && bTitleGood) return 1;
+          const aScore = scoreCandidate(a.url || '');
+          const bScore = scoreCandidate(b.url || '');
+          if (aScore !== bScore) return bScore - aScore;
+          return (b.wordCount || 0) - (a.wordCount || 0);
+        })[0];
+      };
+
       const uniqueCandidates = dedupeCandidates(candidates);
       const explicitCandidates = uniqueCandidates.filter(isExplicitUrl).sort((a, b) => scoreCandidate(b, docType) - scoreCandidate(a, docType));
-      const explicitBatch = explicitCandidates.slice(0, 6);
+      const firstPartyExplicit = explicitCandidates.filter(isFirstPartyOrBrandUrl);
+      const externalExplicit = explicitCandidates.filter(u => !isFirstPartyOrBrandUrl(u));
+      const explicitBatch = (firstPartyExplicit.length > 0 ? firstPartyExplicit : externalExplicit).slice(0, 6);
+      let externalCandidateFallback = null;
+
       if (explicitBatch.length > 0) {
-        // Pass 1: Fast parallel direct fetch across unique explicit links without waiting on slow 10s Jina relays
-        const directExplicitResults = await Promise.all(explicitBatch.map(u => probeSingle(u, { skipRelay: true })));
-        const validDirectExplicit = directExplicitResults.find(Boolean);
-        if (validDirectExplicit) return validDirectExplicit;
+        // Pass 1: Fast parallel direct fetch with early return when a canonical match resolves
+        const directExplicitResults = await new Promise((resolve) => {
+          const results = new Array(explicitBatch.length).fill(null);
+          let completed = 0;
+          let settled = false;
+          let graceTimer = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (graceTimer) clearTimeout(graceTimer);
+            resolve(results);
+          };
+          explicitBatch.forEach((u, idx) => {
+            probeSingle(u, { skipRelay: true }).then((doc) => {
+              results[idx] = doc || null;
+              completed++;
+              if (doc && !settled) {
+                const isTopCanonical = idx === 0 && isFirstPartyOrBrandUrl(doc.url || u) && (doc.wordCount || 0) >= 250;
+                if (isTopCanonical) {
+                  finish();
+                  return;
+                }
+                if (!graceTimer && isFirstPartyOrBrandUrl(doc.url || u)) {
+                  graceTimer = setTimeout(finish, 1800);
+                }
+              }
+              if (completed >= explicitBatch.length) finish();
+            }).catch(() => {
+              completed++;
+              if (completed >= explicitBatch.length) finish();
+            });
+          });
+        });
+        const validDirect = directExplicitResults.filter(Boolean);
+        if (validDirect.length > 0) {
+          const bestDirect = pickBestFromBatch(validDirect);
+          if (bestDirect && isFirstPartyOrBrandUrl(bestDirect.url || '')) {
+            return { doc: bestDirect, sawFirewallBlock };
+          }
+          if (bestDirect) externalCandidateFallback = bestDirect;
+        }
 
         // Pass 2: Parallel fallback to Jina / WAF bypass across top explicit links if direct probes failed
-        const relayExplicitResults = await Promise.all(explicitBatch.slice(0, 4).map(u => probeSingle(u, { skipRelay: false })));
-        const validRelayExplicit = relayExplicitResults.find(Boolean);
-        if (validRelayExplicit) return validRelayExplicit;
+        if (firstPartyExplicit.length > 0) {
+          const relayExplicitResults = await Promise.all(explicitBatch.slice(0, 4).map(u => probeSingle(u, { skipRelay: false })));
+          const validRelay = relayExplicitResults.filter(Boolean);
+          if (validRelay.length > 0) {
+            const bestRelay = pickBestFromBatch(validRelay);
+            if (bestRelay && isFirstPartyOrBrandUrl(bestRelay.url || '')) {
+              return { doc: bestRelay, sawFirewallBlock };
+            }
+            if (bestRelay && !externalCandidateFallback) externalCandidateFallback = bestRelay;
+          }
+        }
       }
 
       // 2. Parallel batched probes for conventional paths (sorted by priority score, deduplicated)
@@ -9191,28 +9326,15 @@ class UniversalApiCrawler {
         const batchResults = await Promise.all(batch.map(probeSingle));
         const validBatch = batchResults.filter(Boolean);
         if (validBatch.length > 0) {
-          validBatch.sort((a, b) => {
-            const aTitleGood = a.title && (a.title.toLowerCase().includes('privacy') || a.title.toLowerCase().includes('terms') || a.title.toLowerCase().includes('policy') || a.title.toLowerCase().includes('use'));
-            const bTitleGood = b.title && (b.title.toLowerCase().includes('privacy') || b.title.toLowerCase().includes('terms') || b.title.toLowerCase().includes('policy') || b.title.toLowerCase().includes('use'));
-            if (aTitleGood && !bTitleGood) return -1;
-            if (!aTitleGood && bTitleGood) return 1;
-
-            const aScore = scoreCandidate(a.url || '');
-            const bScore = scoreCandidate(b.url || '');
-            if (aScore !== bScore) return bScore - aScore;
-
-            return (b.wordCount || 0) - (a.wordCount || 0);
-          });
-
-          const bestInBatch = validBatch[0];
+          const bestInBatch = pickBestFromBatch(validBatch);
           // If bestInBatch is substantive (>= 200 words and matches canonical legal path/title) or heavy agreement (>= 800 words), return immediately
           const bUrl = (bestInBatch.url || '').toLowerCase();
           const bTitle = (bestInBatch.title || '').toLowerCase();
           const isCanonicalLegalPath = bUrl.includes('privacy-policy') || bUrl.includes('terms-of-use') || bUrl.includes('terms-of-service') || bUrl.includes('terms-and-conditions') || bUrl.includes('terms-conditions') || bUrl.includes('terms_conditions') || bUrl.endsWith('/privacy') || bUrl.endsWith('/privacy/') || bUrl.endsWith('/terms') || bUrl.endsWith('/terms/') || bUrl.includes('terms/privacy');
           const isLegalTitle = bTitle.includes('privacy') || bTitle.includes('terms') || bTitle.includes('policy') || bTitle.includes('agreement') || bTitle.includes('condition');
 
-          if (isLegalTitle && ((bestInBatch.wordCount >= 200 && isCanonicalLegalPath) || bestInBatch.wordCount >= 800)) {
-            return bestInBatch;
+          if (isFirstPartyOrBrandUrl(bestInBatch.url || '') && isLegalTitle && ((bestInBatch.wordCount >= 200 && isCanonicalLegalPath) || bestInBatch.wordCount >= 800)) {
+            return { doc: bestInBatch, sawFirewallBlock };
           }
           if (!candidateBest) {
             candidateBest = bestInBatch;
@@ -9237,36 +9359,43 @@ class UniversalApiCrawler {
         }
       }
 
-      if (candidateBest) return candidateBest;
+      if (candidateBest) return { doc: candidateBest, sawFirewallBlock };
+      if (externalCandidateFallback) return { doc: null, externalFallback: externalCandidateFallback, sawFirewallBlock };
 
-      return null;
+      return { doc: null, sawFirewallBlock };
     };
 
     // Step 1: Concurrently probe live candidate URLs for both Privacy Policy and Terms of Service
-    const [pDoc, tDoc] = await Promise.all([
+    const [pRes, tRes] = await Promise.all([
       tryFetchCandidates(privacyCandidates, 'privacy', 'Privacy Policy'),
       tryFetchCandidates(termsCandidates, 'terms', 'Terms of Service')
     ]);
-    let privacyPolicy = pDoc;
-    let termsOfService = tDoc;
+    let privacyPolicy = pRes?.doc || null;
+    let termsOfService = tRes?.doc || null;
+    const externalPrivacyFallback = pRes?.externalFallback || null;
+    const externalTermsFallback = tRes?.externalFallback || null;
+    let privacyFirewallBlocked = Boolean(pRes?.sawFirewallBlock);
+    let termsFirewallBlocked = Boolean(tRes?.sawFirewallBlock);
 
     // Cross-link check: If privacy was found, newly harvested links might be in discoveredTermsUrls
     if (!termsOfService && discoveredTermsUrls.size > 0) {
       const updatedTermsCandidates = Array.from(discoveredTermsUrls);
-      termsOfService = await tryFetchCandidates(updatedTermsCandidates, 'terms', 'Terms of Service');
+      const retryT = await tryFetchCandidates(updatedTermsCandidates, 'terms', 'Terms of Service');
+      termsOfService = retryT?.doc || null;
+      termsFirewallBlocked = termsFirewallBlocked || Boolean(retryT?.sawFirewallBlock);
     }
 
     // If terms was found first and privacy wasn't, check if terms page linked to privacy
     if (!privacyPolicy && discoveredPrivacyUrls.size > 0) {
       const freshPrivacyCandidates = Array.from(discoveredPrivacyUrls);
-      privacyPolicy = await tryFetchCandidates(freshPrivacyCandidates, 'privacy', 'Privacy Policy');
+      const retryP = await tryFetchCandidates(freshPrivacyCandidates, 'privacy', 'Privacy Policy');
+      privacyPolicy = retryP?.doc || null;
+      privacyFirewallBlocked = privacyFirewallBlocked || Boolean(retryP?.sawFirewallBlock);
     }
 
-
-
     // Step 1.5: SPA Client-Side Legal Document Discovery Engine
-    // For modern Single Page Applications (React, Vite, Next.js, Nuxt),
-    // probe client-side scripts to extract authentic compiled legal policies and notices
+    // Runs BEFORE any external third-party vendor fallback so first-party SPA policies always win
+    // (e.g. bcbuzz.org/terms-of-service wins over third-party vendor graphy.com/legal/terms/).
     if (!privacyPolicy || !termsOfService) {
       const spaDocs = await this.extractSpaLegalDocuments({
         html,
@@ -9286,7 +9415,21 @@ class UniversalApiCrawler {
       }
     }
 
-    // Step 1.6: Statutory Baseline Legal Document Synthesis Engine
+    // Only accept external third-party link if NO first-party HTML, convention, or SPA policy was discovered
+    if (!privacyPolicy && externalPrivacyFallback) {
+      privacyPolicy = externalPrivacyFallback;
+    }
+    if (!termsOfService && externalTermsFallback) {
+      termsOfService = externalTermsFallback;
+    }
+
+    // Preserve authentic discovered first-party URLs even if cloud server requests were blocked by WAF/CDN
+    const bestDiscoveredPrivacyUrl = Array.from(discoveredPrivacyUrls).find(u => !/privacy-?prefs|cookie-?settings|ad-?preferences/i.test(u)) || null;
+    const bestDiscoveredTermsUrl = Array.from(discoveredTermsUrls).find(u => !/loyalty|career|candidate/i.test(u)) || Array.from(discoveredTermsUrls)[0] || null;
+    const privacyRetrievalStatus = privacyPolicy ? 'live' : (privacyFirewallBlocked ? 'firewall_blocked' : 'not_found');
+    const termsRetrievalStatus = termsOfService ? 'live' : (termsFirewallBlocked ? 'firewall_blocked' : 'not_found');
+
+    // Step 1.6: Statutory Baseline Legal Document Synthesis Engine (annotated with real retrieval status & discovered URL)
     if (allowStatutoryFallback && (!privacyPolicy || !termsOfService)) {
       const statutoryDocs = this.generateStatutoryLegalDocuments({
         html,
@@ -9295,10 +9438,20 @@ class UniversalApiCrawler {
         projectName
       });
       if (!privacyPolicy && statutoryDocs.privacyPolicy) {
-        privacyPolicy = statutoryDocs.privacyPolicy;
+        privacyPolicy = {
+          ...statutoryDocs.privacyPolicy,
+          retrievalStatus: privacyRetrievalStatus,
+          firewallBlocked: privacyFirewallBlocked,
+          discoveredUrl: bestDiscoveredPrivacyUrl
+        };
       }
       if (!termsOfService && statutoryDocs.termsOfService) {
-        termsOfService = statutoryDocs.termsOfService;
+        termsOfService = {
+          ...statutoryDocs.termsOfService,
+          retrievalStatus: termsRetrievalStatus,
+          firewallBlocked: termsFirewallBlocked,
+          discoveredUrl: bestDiscoveredTermsUrl
+        };
       }
     }
 
@@ -9355,6 +9508,11 @@ class UniversalApiCrawler {
     return {
       hasLegalDocuments: Boolean(privacyPolicy || termsOfService || policiesList.length > 0),
       isFirewallResilient: false,
+      firewallBlocked: Boolean(privacyFirewallBlocked || termsFirewallBlocked),
+      privacyRetrievalStatus,
+      termsRetrievalStatus,
+      discoveredPrivacyUrl: bestDiscoveredPrivacyUrl,
+      discoveredTermsUrl: bestDiscoveredTermsUrl,
       privacyPolicy: privacyPolicy || null,
       termsOfService: termsOfService || null,
       policies: policiesList,
@@ -10035,6 +10193,14 @@ ${orgName} processes personal data strictly under established legal bases:
 We enforce multi-tiered technological and organizational safeguards designed to protect personal data against unauthorized disclosure, loss, or alteration:
 
 - **Cryptographic Encryption:** Digital transmissions are secured via Transport Layer Security (TLS 1.2 / TLS 1.3) cryptographic protocols.
+- **Access Authorization Controls:** Role-based access controls (RBAC) restrict personal record visibility to authorized personnel.
+- **Retention Discipline:** Personal data is retained solely for the duration necessary to satisfy the lawful purposes outlined herein or required by law, after which it is securely expunged or anonymized.
+
+---
+
+### 5. Third-Party Disclosures & Data Transfers
+${orgName} processes third-party disclosures solely under the following conditions:
+
 - **Authorized Service Infrastructure:** Cloud hosting providers, secure transmission services, and administrative software operating under binding confidentiality terms.
 - **Legal Mandates:** When required by applicable statutory regulations, court orders, or supervisory governmental authorities exercising legal jurisdiction.
 - **Organizational Restructuring:** In the event of an institutional reorganization, where data stewardship remains governed by this policy.
@@ -10054,6 +10220,12 @@ To exercise these rights, submit a written inquiry to **${contactEmail}**.
 
 ---
 
+### 7. Data Protection Desk & Grievance Redressal
+In accordance with statutory mandates, inquiries, privacy requests, or grievances concerning data practices may be directed to:
+
+- **Data Fiduciary:** ${orgName}  
+- **Compliance Desk:** Data Privacy & Grievance Officer  
+- **Email:** [${contactEmail}](mailto:${contactEmail})  
 - **Telephone:** ${contactPhone}  
 - **Registered Location:** ${contactAddress}  
 - **Governing Jurisdiction:** ${jurisdiction}  
@@ -10399,6 +10571,11 @@ For legal notices, service questions, or administrative clarifications regarding
       return {
         hasLegalDocuments: Boolean(docs.privacyPolicy || docs.termsOfService || (docs.policies && docs.policies.length > 0)),
         isFirewallResilient: false,
+        firewallBlocked: Boolean(docs.firewallBlocked),
+        privacyRetrievalStatus: docs.privacyRetrievalStatus || (docs.privacyPolicy ? 'live' : 'not_found'),
+        termsRetrievalStatus: docs.termsRetrievalStatus || (docs.termsOfService ? 'live' : 'not_found'),
+        discoveredPrivacyUrl: docs.discoveredPrivacyUrl || null,
+        discoveredTermsUrl: docs.discoveredTermsUrl || null,
         privacyPolicy: docs.privacyPolicy || null,
         termsOfService: docs.termsOfService || null,
         policies: docs.policies || [],
