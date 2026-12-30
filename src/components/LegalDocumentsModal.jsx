@@ -394,6 +394,128 @@ export default function LegalDocumentsModal({
   }, [normalizedTargetUrl, targetUrl, cleanHost, isWebTarget]);
 
   // Optional on-demand fetch if legalDocuments is missing or synthetic, but targetUrl is present
+  const tryBrowserLegalFallback = async (effectiveUrl, needPrivacy, needTerms) => {
+    const origins = (() => {
+      try {
+        const u = effectiveUrl.startsWith('http') ? effectiveUrl : `https://${effectiveUrl}`;
+        const parsed = new URL(u);
+        const list = [];
+        const isIpOrLocal = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(parsed.hostname) || parsed.hostname.includes('localhost');
+        if (!isIpOrLocal && !parsed.hostname.startsWith('www.')) {
+          list.push(`${parsed.protocol}//www.${parsed.hostname}`);
+        }
+        list.push(parsed.origin);
+        return list;
+      } catch {
+        return [];
+      }
+    })();
+    if (origins.length === 0) return {};
+
+    const parseJinaLegal = (rawText, docUrl, fallbackTitle, docType) => {
+      if (!rawText || rawText.length < 400) return null;
+      const lower = rawText.toLowerCase();
+      if (
+        lower.includes('warning: target url returned error 403') ||
+        lower.includes('warning: target url returned error 404') ||
+        lower.includes('warning: target url returned error 503') ||
+        lower.includes('performing security verification') ||
+        lower.includes('title: just a moment...') ||
+        lower.includes('title: page not found') ||
+        lower.includes('title: access denied') ||
+        lower.includes('title: access restricted')
+      ) {
+        return null;
+      }
+      const titleMatch = rawText.match(/^Title:\s*([^\r\n]+)/im);
+      const finalUrlMatch = rawText.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
+      const title = (titleMatch?.[1] || fallbackTitle).trim();
+      const titleLower = title.toLowerCase();
+      const relevant = docType === 'privacy'
+        ? (titleLower.includes('privacy') || titleLower.includes('data protection') || lower.includes('personal data'))
+        : (titleLower.includes('terms') || titleLower.includes('condition') || titleLower.includes('agreement') || lower.includes('governing law'));
+      if (!relevant) return null;
+      const cleaned = sanitizeLegalMarkdown(rawText, cleanHost, origins[0], docUrl);
+      const words = cleaned.split(/\s+/).filter(Boolean);
+      if (words.length < 80) return null;
+      const resolvedUrl = (finalUrlMatch?.[1] || docUrl).trim();
+      return {
+        title,
+        url: resolvedUrl,
+        path: (() => { try { return new URL(resolvedUrl).pathname; } catch { return '/'; } })(),
+        content: cleaned,
+        wordCount: words.length,
+        charCount: cleaned.length,
+        readingTimeMinutes: Math.ceil(words.length / 220),
+        excerpt: cleaned.slice(0, 320) + '...',
+        keyClauses: [],
+        source: 'browser_relay_live',
+        isFirewallResilient: false,
+        firewallStatus: 'Recovered via Browser Edge Relay'
+      };
+    };
+
+    const probeDoc = async (paths, fallbackTitle, docType) => {
+      for (const baseOrigin of origins) {
+        let accessDeniedCount = 0;
+        for (const p of paths) {
+          const docUrl = `${baseOrigin}${p}`;
+          try {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), 7000);
+            const r = await fetch(`https://r.jina.ai/${docUrl}`, {
+              headers: { 'Accept': 'text/plain, text/markdown' },
+              signal: ctrl.signal
+            });
+            clearTimeout(t);
+            if (!r.ok) {
+              if (r.status === 429) return null;
+              continue;
+            }
+            const text = await r.text();
+            if (/title:\s*(?:access denied|access restricted|just a moment)/i.test(text)) {
+              accessDeniedCount++;
+              // If bare/www host denies 3 consecutive paths, switch immediately to the alternate origin
+              if (accessDeniedCount >= 3 && origins.length > 1) break;
+              continue;
+            }
+            const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
+            if (parsed) return parsed;
+          } catch { }
+        }
+      }
+      return null;
+    };
+
+    const [pDoc, tDoc] = await Promise.all([
+      needPrivacy ? probeDoc([
+        '/privacy-policy/',
+        '/privacy/',
+        '/information/privacy.html',
+        '/legal/privacy-policy',
+        '/legal/privacy',
+        '/terms/privacy/',
+        '/privacy-statement',
+        '/privacy_policy',
+        '/us/english/information/privacy-policy/',
+        '/en/legal/privacy-policy'
+      ], `Privacy Policy - ${cleanHost}`, 'privacy') : null,
+      needTerms ? probeDoc([
+        '/terms/',
+        '/terms-of-service/',
+        '/terms-of-use/',
+        '/terms-and-conditions/',
+        '/information/terms-and-conditions.html',
+        '/loyalty/terms-and-conditions.html',
+        '/legal/user-agreement/',
+        '/legal/terms-of-service',
+        '/legal/terms-and-conditions',
+        '/us/english/information/terms-and-conditions/'
+      ], `Terms of Service - ${cleanHost}`, 'terms') : null
+    ]);
+    return { privacyPolicy: pDoc, termsOfService: tDoc };
+  };
+
   const fetchOnDemand = async (force = false) => {
     const effectiveUrl = normalizedTargetUrl || targetUrl;
     if (!effectiveUrl || isBendLensTarget) return;
@@ -401,10 +523,13 @@ export default function LegalDocumentsModal({
     hasAttemptedFetchRef.current = true;
     setIsLoading(true);
     setLoadError(null);
+    let serverPrivacy = null;
+    let serverTerms = null;
+    let serverErrMsg = null;
     try {
       const res = await fetch(`/api/legal?url=${encodeURIComponent(effectiveUrl)}`);
       if (!res.ok) {
-        throw new Error(`Server returned HTTP ${res.status}`);
+        throw new Error(`Legal API returned HTTP ${res.status}`);
       }
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (!ct.includes('application/json')) {
@@ -412,6 +537,9 @@ export default function LegalDocumentsModal({
       }
       const data = await res.json();
       if (data.success && data.legalDocuments) {
+        serverPrivacy = data.legalDocuments.privacyPolicy || null;
+        serverTerms = data.legalDocuments.termsOfService || null;
+        if (data.legalDocuments.error) serverErrMsg = data.legalDocuments.error;
         setLiveDocs((prev) => {
           const prevP = prev?.privacyPolicy || legalDocuments?.privacyPolicy || null;
           const prevT = prev?.termsOfService || legalDocuments?.termsOfService || null;
@@ -444,11 +572,38 @@ export default function LegalDocumentsModal({
         });
       }
     } catch (err) {
-      console.warn('Legal fetch on-demand fallback:', err?.message || String(err));
-      setLoadError(err?.message || 'Failed to fetch live legal documents');
-    } finally {
-      setIsLoading(false);
+      serverErrMsg = err?.message || 'Failed to fetch live legal documents';
+      console.warn('Legal fetch on-demand fallback:', serverErrMsg);
     }
+
+    // Client-side recovery when Vercel datacenter IP fails or returns only statutory fallback
+    const needPrivacy = !serverPrivacy || !serverPrivacy.content || serverPrivacy.source === 'statutory_compliance_engine';
+    const needTerms = !serverTerms || !serverTerms.content || serverTerms.source === 'statutory_compliance_engine';
+    if (needPrivacy || needTerms) {
+      try {
+        const browserDocs = await tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTerms);
+        if (browserDocs.privacyPolicy || browserDocs.termsOfService) {
+          serverErrMsg = null;
+          setLiveDocs((prev) => {
+            const mergedP = browserDocs.privacyPolicy || prev?.privacyPolicy || legalDocuments?.privacyPolicy || null;
+            const mergedT = browserDocs.termsOfService || prev?.termsOfService || legalDocuments?.termsOfService || null;
+            const mergedPolicies = Array.isArray(prev?.policies) ? prev.policies : (Array.isArray(legalDocuments?.policies) ? legalDocuments.policies : []);
+            const mergedHubs = Array.isArray(prev?.policyHubUrls) ? prev.policyHubUrls : (Array.isArray(legalDocuments?.policyHubUrls) ? legalDocuments.policyHubUrls : []);
+            return {
+              hasLegalDocuments: Boolean(mergedP || mergedT || mergedPolicies.length > 0),
+              privacyPolicy: mergedP,
+              termsOfService: mergedT,
+              policies: mergedPolicies,
+              policiesCount: mergedPolicies.length,
+              policyHubUrls: mergedHubs
+            };
+          });
+        }
+      } catch { }
+    }
+
+    if (serverErrMsg) setLoadError(serverErrMsg);
+    setIsLoading(false);
   };
 
   const privacyDoc = useMemo(() => {
@@ -509,7 +664,9 @@ export default function LegalDocumentsModal({
     if (!pol?.url) return;
     setSelectedPolicyUrl(pol.url);
     setSearchQuery('');
-    if (pol.content || policyCache[pol.url]) return;
+    const matchesPrimary = (privacyDoc?.url && privacyDoc.url === pol.url && privacyDoc.content) ||
+      (termsDoc?.url && termsDoc.url === pol.url && termsDoc.content);
+    if (pol.content || policyCache[pol.url] || matchesPrimary) return;
     setLoadingPolicyUrl(pol.url);
     try {
       const res = await fetch(`/api/legal?docUrl=${encodeURIComponent(pol.url)}&title=${encodeURIComponent(pol.title || 'Policy Document')}`);
@@ -536,8 +693,12 @@ export default function LegalDocumentsModal({
     const base = policiesList.find(p => p.url === selectedPolicyUrl) || null;
     const cached = policyCache[selectedPolicyUrl] || null;
     if (cached) return { ...(base || {}), ...cached };
+    if (base && !base.content) {
+      if (privacyDoc?.url === base.url && privacyDoc.content) return { ...base, content: privacyDoc.content };
+      if (termsDoc?.url === base.url && termsDoc.content) return { ...base, content: termsDoc.content };
+    }
     return base;
-  }, [selectedPolicyUrl, policiesList, policyCache]);
+  }, [selectedPolicyUrl, policiesList, policyCache, privacyDoc, termsDoc]);
 
   // Selected document based on active tab (null if origin does not publish document)
   const currentDoc = useMemo(() => {
@@ -1417,10 +1578,16 @@ export default function LegalDocumentsModal({
               </div>
               <div className="space-y-1.5">
                 <div className="font-extrabold text-base text-foreground">
-                  {activeTab === 'privacy' ? 'No Privacy Policy Found' : 'No Terms of Service Found'}
+                  {loadError
+                    ? 'Unable to Load Legal Document'
+                    : activeTab === 'privacy'
+                      ? 'No Privacy Policy Found'
+                      : 'No Terms of Service Found'}
                 </div>
                 <p className="text-xs text-muted leading-relaxed">
-                  The target website <strong className="text-foreground font-mono">{cleanHost}</strong> does not publish a {activeTab === 'privacy' ? 'Privacy Policy' : 'Terms of Service / Terms of Use'}.
+                  {loadError
+                    ? <>The live legal fetch for <strong className="text-foreground font-mono">{cleanHost}</strong> failed: <span className="text-rose-400 font-mono">{loadError}</span>.</>
+                    : <>The target website <strong className="text-foreground font-mono">{cleanHost}</strong> does not publish a {activeTab === 'privacy' ? 'Privacy Policy' : 'Terms of Service / Terms of Use'}.</>}
                 </p>
               </div>
 

@@ -42,6 +42,7 @@ export async function GET(request) {
       }
     });
   } catch (err) {
+    console.error('[API /api/legal GET] Error:', err?.message || err);
     return NextResponse.json({
       success: false,
       error: err.message || 'Failed to extract legal documents'
@@ -71,6 +72,7 @@ export async function POST(request) {
       }
     });
   } catch (err) {
+    console.error('[API /api/legal GET] Error:', err?.message || err);
     return NextResponse.json({
       success: false,
       error: err.message || 'Failed to extract legal documents'

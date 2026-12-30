@@ -32,6 +32,18 @@ function safeResponseJson(data) {
   }
 }
 
+function compactLegalDocs(ld) {
+  if (!ld) return null;
+  return {
+    hasLegalDocuments: Boolean(ld.hasLegalDocuments),
+    policiesCount: ld.policiesCount || ld.policies?.length || 0,
+    policyHubUrls: ld.policyHubUrls || [],
+    privacyPolicy: ld.privacyPolicy ? { ...ld.privacyPolicy, content: undefined } : null,
+    termsOfService: ld.termsOfService ? { ...ld.termsOfService, content: undefined } : null,
+    policies: Array.isArray(ld.policies) ? ld.policies.map(p => ({ ...p, content: null })) : []
+  };
+}
+
 function saveToHistory(result) {
   try {
     let history = [];
@@ -238,21 +250,22 @@ export async function POST(request) {
           result.schema = { tables: [], relationships: [] };
         }
 
+        const compactedLegal = compactLegalDocs(result.legalDocuments);
         if (result.personas?.developer) {
           result.personas.developer.techStack = result.techStack;
           result.personas.developer.cloudProvider = result.cloudProvider;
-          result.personas.developer.legalDocuments = result.legalDocuments;
+          result.personas.developer.legalDocuments = compactedLegal;
           result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
         }
         if (result.personas?.manager) {
           result.personas.manager.techStack = result.techStack;
           result.personas.manager.cloudProvider = result.cloudProvider;
-          result.personas.manager.legalDocuments = result.legalDocuments;
+          result.personas.manager.legalDocuments = compactedLegal;
         }
         if (result.personas?.business) {
           result.personas.business.techStack = result.techStack;
           result.personas.business.cloudProvider = result.cloudProvider;
-          result.personas.business.legalDocuments = result.legalDocuments;
+          result.personas.business.legalDocuments = compactedLegal;
         }
 
         saveToHistory(result);
@@ -262,8 +275,7 @@ export async function POST(request) {
           data: result,
           telemetry: crawlResult.telemetry,
           techStack: result.techStack,
-          cloudProvider: result.cloudProvider,
-          legalDocuments: result.legalDocuments
+          cloudProvider: result.cloudProvider
         }));
       }
     }
@@ -432,21 +444,22 @@ export async function POST(request) {
                     if (!crawlResult.sqlSchema) {
                       result.schema = { tables: [], relationships: [] };
                     }
+                    const compactedLegal = compactLegalDocs(result.legalDocuments);
                     if (result.personas?.developer) {
                       result.personas.developer.techStack = result.techStack;
                       result.personas.developer.cloudProvider = result.cloudProvider;
-                      result.personas.developer.legalDocuments = result.legalDocuments;
+                      result.personas.developer.legalDocuments = compactedLegal;
                       result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
                     }
                     if (result.personas?.manager) {
                       result.personas.manager.techStack = result.techStack;
                       result.personas.manager.cloudProvider = result.cloudProvider;
-                      result.personas.manager.legalDocuments = result.legalDocuments;
+                      result.personas.manager.legalDocuments = compactedLegal;
                     }
                     if (result.personas?.business) {
                       result.personas.business.techStack = result.techStack;
                       result.personas.business.cloudProvider = result.cloudProvider;
-                      result.personas.business.legalDocuments = result.legalDocuments;
+                      result.personas.business.legalDocuments = compactedLegal;
                     }
                     saveToHistory(result);
                     return NextResponse.json(safeResponseJson({
@@ -454,8 +467,7 @@ export async function POST(request) {
                       data: result,
                       telemetry: crawlResult.telemetry,
                       techStack: result.techStack,
-                      cloudProvider: result.cloudProvider,
-                      legalDocuments: result.legalDocuments
+                      cloudProvider: result.cloudProvider
                     }));
                   }
                 } catch (crawlErr) {
@@ -824,21 +836,22 @@ export async function POST(request) {
         if (!crawlResult.sqlSchema) {
           result.schema = { tables: [], relationships: [] };
         }
+        const compactedLegal = compactLegalDocs(result.legalDocuments);
         if (result.personas?.developer) {
           result.personas.developer.techStack = result.techStack;
           result.personas.developer.cloudProvider = result.cloudProvider;
-          result.personas.developer.legalDocuments = result.legalDocuments;
+          result.personas.developer.legalDocuments = compactedLegal;
           result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
         }
         if (result.personas?.manager) {
           result.personas.manager.techStack = result.techStack;
           result.personas.manager.cloudProvider = result.cloudProvider;
-          result.personas.manager.legalDocuments = result.legalDocuments;
+          result.personas.manager.legalDocuments = compactedLegal;
         }
         if (result.personas?.business) {
           result.personas.business.techStack = result.techStack;
           result.personas.business.cloudProvider = result.cloudProvider;
-          result.personas.business.legalDocuments = result.legalDocuments;
+          result.personas.business.legalDocuments = compactedLegal;
         }
         saveToHistory(result);
         return NextResponse.json(safeResponseJson({
@@ -846,8 +859,7 @@ export async function POST(request) {
           data: result,
           telemetry: crawlResult.telemetry,
           techStack: result.techStack,
-          cloudProvider: result.cloudProvider,
-          legalDocuments: result.legalDocuments
+          cloudProvider: result.cloudProvider
         }));
       }
       if (crawlResult?.telemetry?.error) {

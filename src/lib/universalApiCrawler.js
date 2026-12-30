@@ -8123,10 +8123,10 @@ class UniversalApiCrawler {
         try {
           const resolved = new URL(p, origin).href;
           if (lower.includes('privacy')) {
-            discoveredPrivacyUrls.add(resolved);
+            addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
           }
           if (lower.includes('terms') || lower.includes('condition') || lower.includes('tos') || lower.includes('carriage')) {
-            discoveredTermsUrls.add(resolved);
+            addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
           }
         } catch { }
       }
@@ -8311,34 +8311,50 @@ class UniversalApiCrawler {
     const coreAltPrivacyPaths = ['/privacy-policy/', '/privacy-policy', '/privacy/', '/privacy', '/legal/privacy-policy', '/legal/privacy', '/terms/privacy/', '/about/policies/privacy/', '/information/privacy.html', '/privacy-statement'];
     const coreAltTermsPaths = ['/terms', '/terms/', '/terms-of-service', '/terms-of-service/', '/terms-of-use', '/terms-of-use/', '/terms-and-conditions', '/terms-and-conditions/', '/terms-conditions', '/legal/terms-of-service', '/legal/terms-and-conditions', '/terms/terms-of-use/'];
 
-    const privacyCandidates = Array.from(new Set([
-      ...Array.from(discoveredPrivacyUrls),
-      ...primaryPrivacyPaths.map(p => `${origin}${p}`),
-      ...(altPrimaryOrigin ? coreAltPrivacyPaths.map(p => `${altPrimaryOrigin}${p}`) : []),
-      ...Array.from(candidateOrigins)
-        .filter(o => o !== origin && o !== altPrimaryOrigin && !o.includes('://pay.'))
-        .flatMap(o => [
-          `${o}/privacy/`,
-          `${o}/privacy`,
-          `${o}/privacy_policy/`,
-          `${o}/privacy_policy`,
-          `${o}/privacy_policy.html`,
-          `${o}/privacy-policy/`,
-          `${o}/privacy-policy`,
-          `${o}/privacypolicy/`,
-          `${o}/privacypolicy`,
-          `${o}/privacypolicy.html`,
-          `${o}/legal/privacy-policy/`,
-          `${o}/legal/privacy-policy`,
-          `${o}/legal/privacy/`,
-          `${o}/legal/privacy`,
-          `${o}/policies/privacy/`,
-          `${o}/policies/privacy`,
-          `${o}/terms/privacy/`,
-          `${o}/site/privacy`,
-          `${o}/site-policy/privacy-policies`
-        ])
-    ]));
+      const isBareApexBlocked = (() => {
+        try {
+          const oh = new URL(origin).hostname.toLowerCase();
+          return !oh.startsWith('www.') && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(oh) && !oh.includes('localhost') &&
+            (!html || html.trim().length < 300 || this.isFirewallBlocked({ status: 200, text: html }));
+        } catch { return false; }
+      })();
+      const canonicalProbeOrigin = (() => {
+        if (!isBareApexBlocked) return origin;
+        try {
+          const u = new URL(origin);
+          return `${u.protocol}//www.${u.hostname}`;
+        } catch { return origin; }
+      })();
+      const effectiveAltOrigin = isBareApexBlocked ? origin : altPrimaryOrigin;
+
+      const privacyCandidates = Array.from(new Set([
+        ...Array.from(discoveredPrivacyUrls),
+        ...primaryPrivacyPaths.map(p => `${canonicalProbeOrigin}${p}`),
+        ...(effectiveAltOrigin && effectiveAltOrigin !== canonicalProbeOrigin ? coreAltPrivacyPaths.map(p => `${effectiveAltOrigin}${p}`) : []),
+        ...Array.from(candidateOrigins)
+          .filter(o => o !== canonicalProbeOrigin && o !== effectiveAltOrigin && !o.includes('://pay.'))
+          .flatMap(o => [
+            `${o}/privacy/`,
+            `${o}/privacy`,
+            `${o}/privacy_policy/`,
+            `${o}/privacy_policy`,
+            `${o}/privacy_policy.html`,
+            `${o}/privacy-policy/`,
+            `${o}/privacy-policy`,
+            `${o}/privacypolicy/`,
+            `${o}/privacypolicy`,
+            `${o}/privacypolicy.html`,
+            `${o}/legal/privacy-policy/`,
+            `${o}/legal/privacy-policy`,
+            `${o}/legal/privacy/`,
+            `${o}/legal/privacy`,
+            `${o}/policies/privacy/`,
+            `${o}/policies/privacy`,
+            `${o}/terms/privacy/`,
+            `${o}/site/privacy`,
+            `${o}/site-policy/privacy-policies`
+          ])
+      ]));
 
     const primaryTermsPaths = [
       '/terms/terms-of-use/?locale=en_US',
@@ -8437,10 +8453,10 @@ class UniversalApiCrawler {
 
     const termsCandidates = Array.from(new Set([
       ...Array.from(discoveredTermsUrls),
-      ...primaryTermsPaths.map(p => `${origin}${p}`),
-      ...(altPrimaryOrigin ? coreAltTermsPaths.map(p => `${altPrimaryOrigin}${p}`) : []),
+      ...primaryTermsPaths.map(p => `${canonicalProbeOrigin}${p}`),
+      ...(effectiveAltOrigin && effectiveAltOrigin !== canonicalProbeOrigin ? coreAltTermsPaths.map(p => `${effectiveAltOrigin}${p}`) : []),
       ...Array.from(candidateOrigins)
-        .filter(o => o !== origin && o !== altPrimaryOrigin && !o.includes('://pay.'))
+        .filter(o => o !== canonicalProbeOrigin && o !== effectiveAltOrigin && !o.includes('://pay.'))
         .flatMap(o => [
           `${o}/terms/`,
           `${o}/terms`,
@@ -8475,7 +8491,20 @@ class UniversalApiCrawler {
 
     const tryFetchCandidates = async (candidates, docType, defaultTitle) => {
       const isServerlessEnv = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
-      const isExplicitUrl = (u) => discoveredPrivacyUrls.has(u) || discoveredTermsUrls.has(u);
+      const normalizeExplicitKey = (u) => {
+        const clean = stripLegalTrackingParams(u);
+        try {
+          const uo = new URL(clean);
+          return `${uo.hostname.toLowerCase().replace(/^www\./, '')}${uo.pathname.replace(/\/+$/, '').toLowerCase()}${uo.search.toLowerCase()}`;
+        } catch {
+          return clean.replace(/\/+$/, '').toLowerCase();
+        }
+      };
+      const explicitKeys = new Set([
+        ...Array.from(discoveredPrivacyUrls).map(normalizeExplicitKey),
+        ...Array.from(discoveredTermsUrls).map(normalizeExplicitKey)
+      ]);
+      const isExplicitUrl = (u) => discoveredPrivacyUrls.has(u) || discoveredTermsUrls.has(u) || explicitKeys.has(normalizeExplicitKey(u));
 
       const formatAndValidateMeta = (meta, candidateUrl) => {
         if (!meta || meta.wordCount < 80 || this.isCssContent(meta.content)) return null;
@@ -8545,7 +8574,7 @@ class UniversalApiCrawler {
       let activeRelayCount = 0;
       const relayWaitQueue = [];
       const acquireRelaySlot = () => new Promise((resolve) => {
-        if (activeRelayCount < 2) {
+        if (activeRelayCount < 4) {
           activeRelayCount++;
           resolve();
         } else {
@@ -8554,7 +8583,7 @@ class UniversalApiCrawler {
       });
       const releaseRelaySlot = () => {
         activeRelayCount = Math.max(0, activeRelayCount - 1);
-        if (relayWaitQueue.length > 0 && activeRelayCount < 2) {
+        if (relayWaitQueue.length > 0 && activeRelayCount < 4) {
           const next = relayWaitQueue.shift();
           if (next) next();
         }
@@ -8571,7 +8600,7 @@ class UniversalApiCrawler {
           let uHost = '';
           try { uHost = new URL(u).hostname.toLowerCase(); } catch { }
           const hostBypassFails = wafBypassFailsByHost.get(uHost) || 0;
-          if (!isExplicitUrl(u) && hostBypassFails >= 3) {
+          if (!isExplicitUrl(u) && hostBypassFails >= 8) {
             return null;
           }
           if (!isExplicitUrl(u) && (wafTimeoutFailsByHost.get(uHost) || 0) >= 4) {
@@ -8877,7 +8906,7 @@ class UniversalApiCrawler {
           );
 
           const prevAttempts = wafBypassAttemptsByHost.get(uHost) || 0;
-          if (isHighPriorityPath && (isExplicitUrl(u) || (hostBypassFails < 3 && prevAttempts < 10)) && (isActivelyChallenged || (isExplicitUrl(u) && this.isFirewallBlocked(r)))) {
+          if (isHighPriorityPath && (isExplicitUrl(u) || (hostBypassFails < 8 && prevAttempts < 12)) && (isActivelyChallenged || (isExplicitUrl(u) && this.isFirewallBlocked(r)))) {
             if (!isExplicitUrl(u) && uHost) {
               wafBypassAttemptsByHost.set(uHost, prevAttempts + 1);
             }
@@ -9036,8 +9065,8 @@ class UniversalApiCrawler {
           } else {
             score -= 50;  // Third-party domains are severely downranked!
           }
-          if (origin && uObj.hostname === new URL(origin).hostname) {
-            score += 15; // Prefer canonical active origin host (e.g. www. vs bare apex)
+          if (canonicalProbeOrigin && uObj.hostname === new URL(canonicalProbeOrigin).hostname) {
+            score += 15; // Prefer canonical active origin host (www. when bare apex is blocked/empty)
           }
         } catch { }
 
@@ -9050,6 +9079,7 @@ class UniversalApiCrawler {
           else if (lPath === '/privacy' || lPath === '/privacy/') score += 115;
           else if (lPath === '/legal/privacy-policy' || lPath === '/legal/privacy-policy/' || lPath === '/legal/privacy' || lPath === '/legal/privacy/') score += 110;
           else if (lPath === '/privacy_policy' || lPath === '/privacy_policy/' || lPath === '/privacy.html') score += 105;
+          else if (lPath === '/information/privacy.html' || lPath === '/information/privacy' || lPath === '/terms/privacy' || lPath === '/terms/privacy/') score += 108;
           if (l.includes('privacystatement') || l.includes('privacy-statement')) score += 85;
           if (l.includes('site-policy/privacy-policies') || l.includes('site/privacy')) score += 50;
           if (l.includes('terms/privacy') || l.includes('policies/privacy') || l.includes('about/policies/privacy') || l.includes('information/privacy') || l.includes('privacy.html')) score += 45;
@@ -9066,6 +9096,7 @@ class UniversalApiCrawler {
           else if (lPath === '/terms-of-use' || lPath === '/terms-of-use/' || lPath === '/terms-and-conditions' || lPath === '/terms-and-conditions/') score += 115;
           else if (lPath === '/terms-conditions' || lPath === '/terms-conditions/' || lPath === '/legal/terms-of-service' || lPath === '/legal/terms-and-conditions' || lPath === '/legal/terms') score += 110;
           else if (lPath === '/tos' || lPath === '/tos/' || lPath === '/terms.html') score += 105;
+          else if (lPath === '/information/terms-and-conditions.html' || lPath === '/loyalty/terms-and-conditions.html' || lPath === '/terms/terms-of-use' || lPath === '/terms/terms-of-use/') score += 108;
           else if (lPath === '/legal/user-agreement' || lPath === '/legal/user_agreement' || lPath === '/legal/ssa' || lPath === '/legal/consumer') score += 95;
           if (l.includes('user_agreement') || l.includes('user-agreement')) score += 60;
           if (l.includes('site-policy/terms') || l.includes('site/terms')) score += 50;
@@ -9081,7 +9112,7 @@ class UniversalApiCrawler {
         return score;
       };
       const dedupeCandidates = (arr) => {
-        const originHost = (() => { try { return new URL(origin).hostname.toLowerCase(); } catch { return ''; } })();
+        const originHost = (() => { try { return new URL(canonicalProbeOrigin).hostname.toLowerCase(); } catch { return ''; } })();
         const bestByKey = new Map();
         for (const raw of arr) {
           const clean = stripLegalTrackingParams(raw);
@@ -9121,7 +9152,7 @@ class UniversalApiCrawler {
       const batchSize = 8;
       let candidateBest = null;
       const specStartMs = Date.now();
-      const maxSpecBudgetMs = isServerlessEnv ? 11500 : 13000;
+      const maxSpecBudgetMs = isServerlessEnv ? 18000 : 20000;
       specDeadlineMs = specStartMs + maxSpecBudgetMs;
 
       for (let i = 0; i < targetConventions.length; i += batchSize) {
@@ -9257,7 +9288,7 @@ class UniversalApiCrawler {
         charCount: privacyPolicy.charCount || 0,
         lastUpdated: privacyPolicy.lastUpdated || null,
         keyClauses: privacyPolicy.keyClauses || [],
-        content: privacyPolicy.content || null,
+        content: null,
         excerpt: privacyPolicy.excerpt || '',
         source: privacyPolicy.source || 'origin_live'
       });
@@ -9277,7 +9308,7 @@ class UniversalApiCrawler {
         charCount: termsOfService.charCount || 0,
         lastUpdated: termsOfService.lastUpdated || null,
         keyClauses: termsOfService.keyClauses || [],
-        content: termsOfService.content || null,
+        content: null,
         excerpt: termsOfService.excerpt || '',
         source: termsOfService.source || 'origin_live'
       });
@@ -10002,17 +10033,6 @@ To exercise these rights, submit a written inquiry to **${contactEmail}**.
 
 ---
 
-### 7. Digital Telemetry and Cookies
-Our web application utilizes essential technical cookies and functional session variables required for page navigation and layout rendering. We do not deploy invasive cross-site advertising trackers or unauthorized surveillance scripts.
-
----
-
-### 8. Data Protection Desk & Grievance Redressal
-In accordance with statutory mandates, all inquiries, privacy requests, or grievances concerning data practices may be directed to:
-
-- **Data Fiduciary:** ${orgName}  
-- **Compliance Desk:** Data Privacy & Grievance Officer  
-- **Email:** [${contactEmail}](mailto:${contactEmail})  
 - **Telephone:** ${contactPhone}  
 - **Registered Location:** ${contactAddress}  
 - **Governing Jurisdiction:** ${jurisdiction}  

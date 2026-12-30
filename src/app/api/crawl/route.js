@@ -201,21 +201,32 @@ export async function POST(request) {
       result.schema = { tables: [], relationships: [] };
     }
 
+    const compactLegalDocs = result.legalDocuments ? {
+      hasLegalDocuments: Boolean(result.legalDocuments.hasLegalDocuments),
+      policiesCount: result.legalDocuments.policiesCount || result.legalDocuments.policies?.length || 0,
+      policyHubUrls: result.legalDocuments.policyHubUrls || [],
+      privacyPolicy: result.legalDocuments.privacyPolicy ? { ...result.legalDocuments.privacyPolicy, content: undefined } : null,
+      termsOfService: result.legalDocuments.termsOfService ? { ...result.legalDocuments.termsOfService, content: undefined } : null,
+      policies: Array.isArray(result.legalDocuments.policies)
+        ? result.legalDocuments.policies.map(p => ({ ...p, content: null }))
+        : []
+    } : null;
+
     if (result.personas?.developer) {
       result.personas.developer.techStack = result.techStack;
       result.personas.developer.cloudProvider = result.cloudProvider;
-      result.personas.developer.legalDocuments = result.legalDocuments;
+      result.personas.developer.legalDocuments = compactLegalDocs;
       result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
     }
     if (result.personas?.manager) {
       result.personas.manager.techStack = result.techStack;
       result.personas.manager.cloudProvider = result.cloudProvider;
-      result.personas.manager.legalDocuments = result.legalDocuments;
+      result.personas.manager.legalDocuments = compactLegalDocs;
     }
     if (result.personas?.business) {
       result.personas.business.techStack = result.techStack;
       result.personas.business.cloudProvider = result.cloudProvider;
-      result.personas.business.legalDocuments = result.legalDocuments;
+      result.personas.business.legalDocuments = compactLegalDocs;
     }
 
     saveToHistory(result);
@@ -225,8 +236,7 @@ export async function POST(request) {
       data: result,
       telemetry: crawlResult.telemetry,
       techStack: result.techStack,
-      cloudProvider: result.cloudProvider,
-      legalDocuments: result.legalDocuments
+      cloudProvider: result.cloudProvider
     }));
   } catch (error) {
     console.error('Universal Crawler Route Error:', error);
