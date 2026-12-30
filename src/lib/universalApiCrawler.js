@@ -7972,11 +7972,19 @@ class UniversalApiCrawler {
             if ((!targetApex || sApex === targetApex) && !isTrackerSubdomainHost(resolved)) scriptCandidates.add(resolved);
           } catch { }
         }
-        const sortedEntryScripts = Array.from(scriptCandidates).sort((a, b) => {
-          const aScore = /(?:main|index|app|footer|legal|privacy|terms|policy)/i.test(a) ? 1 : 0;
-          const bScore = /(?:main|index|app|footer|legal|privacy|terms|policy)/i.test(b) ? 1 : 0;
-          return bScore - aScore;
-        }).slice(0, 3);
+        const sortedEntryScripts = Array.from(scriptCandidates)
+          .filter(su => !/\/public\/[a-f0-9]{24,}$/i.test(su))
+          .sort((a, b) => {
+            const scoreScript = (s) => {
+              let sc = 0;
+              if (/(?:main|index|app|footer|legal|privacy|terms|policy)/i.test(s)) sc += 10;
+              if (/(?:chunk|bundle|vendor)/i.test(s)) sc += 3;
+              if (/(?:^|\/)(?:runtime|polyfills)(?:[-.]|$)/i.test(s)) sc -= 10;
+              return sc;
+            };
+            return scoreScript(b) - scoreScript(a);
+          })
+          .slice(0, 5);
         const fetchedBundles = await Promise.allSettled(
           sortedEntryScripts.map(su => this.safeFetch(su, { timeout: 6500, customHeaders, context: 'script', origin }))
         );
@@ -10010,9 +10018,6 @@ We enforce multi-tiered technological and organizational safeguards designed to 
 - **Retention Discipline:** Personal data is retained solely for the duration necessary to satisfy the lawful purposes outlined herein or required by law, after which it is securely expunged or anonymized.
 
 ---
-
-### 5. Third-Party Disclosures & Data Transfers
-${orgName} strictly prohibits selling, leasing, or monetizing personal data. Disclosures occur solely under the following conditions:
 
 - **Authorized Service Infrastructure:** Cloud hosting providers, secure transmission services, and administrative software operating under binding confidentiality terms.
 - **Legal Mandates:** When required by applicable statutory regulations, court orders, or supervisory governmental authorities exercising legal jurisdiction.
