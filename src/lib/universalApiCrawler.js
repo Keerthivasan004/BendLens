@@ -3281,7 +3281,7 @@ class UniversalApiCrawler {
       try {
         if (pLegalDocuments) {
           const elapsed = Date.now() - startTime;
-          const waitBudget = isServerless ? Math.min(14000, Math.max(5000, maxCrawlTimeMs - elapsed)) : Math.min(20000, Math.max(6000, maxCrawlTimeMs - elapsed));
+          const waitBudget = isServerless ? Math.min(24000, Math.max(6000, maxCrawlTimeMs - elapsed)) : Math.min(24000, Math.max(8000, maxCrawlTimeMs - elapsed));
           legalDocuments = await Promise.race([
             pLegalDocuments,
             new Promise((resolve) => setTimeout(() => resolve(null), waitBudget))
@@ -7540,12 +7540,38 @@ class UniversalApiCrawler {
     if (res.headers && res.headers['x-amzn-waf-action'] === 'challenge') return true;
     if (!res.text || typeof res.text !== 'string' || res.text.length < 50) return true;
     const t = res.text.toLowerCase();
-    return (
+    const titleMatch = t.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+    const titleText = titleMatch ? titleMatch[1].trim() : '';
+    const hasExplicitBlockTitle =
+      titleText === 'just a moment...' ||
+      titleText === 'attention required! | cloudflare' ||
+      titleText === 'access denied' ||
+      titleText === 'access restricted' ||
+      titleText === '403 forbidden' ||
+      titleText === 'error 403';
+    const hasStrongWafSignature =
+      hasExplicitBlockTitle ||
       t.includes('attention required! | cloudflare') ||
-      t.includes('just a moment...') ||
       t.includes('cf-browser-verification') ||
       t.includes('cf-chl-bypass') ||
       t.includes('checking your browser before accessing') ||
+      t.includes('warning: target url returned error 403') ||
+      t.includes('performing security verification') ||
+      t.includes('x-amzn-waf-action') ||
+      t.includes('token.awswaf.com') ||
+      t.includes('gokuprops') ||
+      t.includes('/failover/css/akamai.css') ||
+      t.includes('waf error page') ||
+      t.includes('class="akamai-error');
+    if (hasStrongWafSignature) return true;
+
+    // Phrase-based WAF heuristics only apply to compact challenge/error bodies,
+    // never to full real HTML/SPA documents whose i18n JSON or legal text mentions those phrases.
+    const isFullRealPage = t.length >= 15000 || (t.includes('<script src=') && !/\/_incapsula_resource|captcha-delivery\.com|px-captcha|challenge-platform/i.test(t));
+    if (isFullRealPage) return false;
+
+    return (
+      t.includes('just a moment...') ||
       t.includes('access denied') ||
       t.includes('cloudflare ray id') ||
       t.includes('incapsula') ||
@@ -7553,20 +7579,13 @@ class UniversalApiCrawler {
       t.includes('perimeterx') ||
       t.includes('datadome') ||
       t.includes('awswaf') ||
-      t.includes('gokuprops') ||
-      t.includes('token.awswaf.com') ||
-      t.includes('x-amzn-waf-action') ||
       t.includes('challenge-container') ||
       t.includes('request blocked by security policy') ||
-      t.includes('/failover/css/akamai.css') ||
-      t.includes('waf error page') ||
-      t.includes('class="akamai-error') ||
-      t.includes('<title>access restricted</title>') ||
       t.includes('access is blocked due to vpn') ||
       t.includes('please disable your vpn') ||
       t.includes('unsupported location') ||
       t.includes('not available in your region') ||
-      (res.status === 200 && t.length < 2500 && !t.includes('<script src=') && (t.includes('403 forbidden') || t.includes('access denied') || t.includes('access restricted') || t.includes('request blocked')))
+      (res.status === 200 && t.length < 2500 && (t.includes('403 forbidden') || t.includes('access restricted') || t.includes('request blocked')))
     );
   }
 
@@ -7595,7 +7614,8 @@ class UniversalApiCrawler {
     discoveredSubdomains = new Set(),
     discoveredScriptUrls = new Set(),
     scriptContents = new Map(),
-    allowStatutoryFallback = true
+    allowStatutoryFallback = true,
+    skipHomeRelay = false
   }) {
     const discoveredPrivacyUrls = new Set();
     const discoveredTermsUrls = new Set();
@@ -7681,20 +7701,39 @@ class UniversalApiCrawler {
       return false;
     };
 
-    const addDiscoveredLegalUrl = (set, urlStr) => {
+    const stripLegalTrackingParams = (urlStr) => {
       try {
         const uObj = new URL(urlStr);
+        uObj.hash = '';
+        const dropKeys = [];
+        for (const k of uObj.searchParams.keys()) {
+          if (/^(?:linknav|icid|ref|referrer|src|source|from|cid|gclid|fbclid|msclkid|trk|campaign|utm_.*|mc_.*|mkt_.*|_ga.*|_gl.*)$/i.test(k)) {
+            dropKeys.push(k);
+          }
+        }
+        for (const k of dropKeys) uObj.searchParams.delete(k);
+        return uObj.href;
+      } catch {
+        return urlStr;
+      }
+    };
+
+    const addDiscoveredLegalUrl = (set, urlStr) => {
+      const cleanedUrl = stripLegalTrackingParams(urlStr);
+      try {
+        const uObj = new URL(cleanedUrl);
         const origObj = new URL(origin);
         if (uObj.hostname !== origObj.hostname && this.getApexDomain(uObj.hostname) === this.getApexDomain(origObj.hostname)) {
           if (uObj.hostname === `www.${origObj.hostname}` || origObj.hostname === `www.${uObj.hostname}`) {
-            const mirror = new URL(urlStr);
+            const mirror = new URL(cleanedUrl);
             mirror.hostname = origObj.hostname;
             mirror.protocol = origObj.protocol;
             set.add(mirror.href);
+            return;
           }
         }
       } catch { }
-      set.add(urlStr);
+      set.add(cleanedUrl);
     };
 
     const harvestLinksFromHtml = (pageHtml, pageBaseUrl) => {
@@ -7817,24 +7856,44 @@ class UniversalApiCrawler {
       }
 
       // Also harvest from JSON attributes in script tags and inline state (e.g. Next.js, React, SPA state)
-      // e.g. "href":"/terms/privacy/", "url":"/terms-of-use", "link":"https://www.udemy.com/terms/privacy/"
-      const jsonAttrRegex = /["'](?:href|url|link|path)["']\s*:\s*["']([^"']*(?:privacy|terms|tos|carriage)[^"']*)["']/gi;
+      // e.g. "href":"/terms/privacy/", "url":"/terms-of-use", "link":"https://example.com/terms/privacy/"
+      const jsonAttrRegex = /["'](?:href|url|link|path)["']\s*:\s*["']([^"']*(?:privacy|terms|user[-_]agreement|conditions|disclaimer|tos|carriage)[^"']*)["']/gi;
       let jm;
       while ((jm = jsonAttrRegex.exec(pageHtml)) !== null) {
         const raw = this.decodeHtmlEntities(jm[1] || '').trim();
         if (!raw || raw.startsWith('#') || raw.startsWith('javascript:')) continue;
         if (this.isStaticAssetUrl(raw)) continue;
-        try {
-          const resolved = new URL(raw, pageBaseUrl).href;
-          const lower = raw.toLowerCase();
-          const linkApex = this.getApexDomain(new URL(resolved).hostname);
-          const isFirstParty = !targetApex || linkApex === targetApex;
-          const isEligibleExternal = !isFirstParty && !isUnrelatedThirdPartyLegalDomain(linkApex);
-          if (isFirstParty || isEligibleExternal) {
-            if (lower.includes('privacy')) addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
-            if (lower.includes('terms') || lower.includes('condition') || lower.includes('tos') || lower.includes('disclaimer')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
+        // Expand tokenized legal URL templates discovered verbatim in site config/state (e.g. /legal/{region}/{language}/privacy_policy.html)
+        const rawVariants = [];
+        if (/\{(?:reg(?:ion)?|country|lang(?:uage)?|lan|locale)\}/i.test(raw)) {
+          const detectedRegionMatch = pageHtml.match(/(?:country_code|countryCode|region_code|regionCode)["']?\s*[:=]\s*["']?([a-z]{2})\b/i);
+          const detectedLangMatch = pageHtml.match(/<html\b[^>]*?\blang\s*=\s*["']([a-z]{2})(?:[-_][a-z]{2})?["']/i);
+          const regHints = [...new Set([detectedRegionMatch?.[1]?.toLowerCase(), 'us', 'in', 'gb'].filter(Boolean))];
+          const langHints = [...new Set([detectedLangMatch?.[1]?.toLowerCase() === 'en' ? 'eng' : detectedLangMatch?.[1]?.toLowerCase(), 'eng', 'en'].filter(Boolean))];
+          for (const rg of regHints.slice(0, 2)) {
+            for (const lg of langHints.slice(0, 2)) {
+              const expanded = raw
+                .replace(/\{(?:reg(?:ion)?|country)\}/gi, rg)
+                .replace(/\{(?:lang(?:uage)?|lan|locale)\}/gi, lg);
+              if (!/[{}]/.test(expanded)) rawVariants.push(expanded);
+            }
           }
-        } catch { }
+        } else {
+          rawVariants.push(raw);
+        }
+        for (const variant of rawVariants) {
+          try {
+            const resolved = new URL(variant, pageBaseUrl).href;
+            const lower = variant.toLowerCase();
+            const linkApex = this.getApexDomain(new URL(resolved).hostname);
+            const isFirstParty = !targetApex || linkApex === targetApex;
+            const isEligibleExternal = !isFirstParty && !isUnrelatedThirdPartyLegalDomain(linkApex);
+            if (isFirstParty || isEligibleExternal) {
+              if (lower.includes('privacy')) addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
+              if (lower.includes('terms') || lower.includes('user_agreement') || lower.includes('user-agreement') || lower.includes('condition') || lower.includes('tos') || lower.includes('disclaimer')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
+            }
+          } catch { }
+        }
       }
 
       // Also harvest from Markdown formatted links (e.g. from Jina reader, CMS markdown, or raw documentation)
@@ -7862,8 +7921,8 @@ class UniversalApiCrawler {
 
     harvestLinksFromHtml(html, effectiveDocBase);
 
-    // Pre-harvest fallback ONLY when initial HTML is genuinely empty or WAF-challenged (never on live Angular/React SPA shells)
-    if ((discoveredPrivacyUrls.size === 0 || discoveredTermsUrls.size === 0) && origin && (!html || html.trim().length < 300 || this.isFirewallBlocked({ status: 200, text: html }))) {
+    // Pre-harvest fallback ONLY when initial HTML is genuinely empty or WAF-challenged (never on live Angular/React SPA shells or when caller already tried relay)
+    if (!skipHomeRelay && (discoveredPrivacyUrls.size === 0 || discoveredTermsUrls.size === 0) && origin && (!html || html.trim().length < 300 || this.isFirewallBlocked({ status: 200, text: html }))) {
       try {
         const homeRelayUrl = `https://r.jina.ai/${(targetUrl || origin).replace(/^http:\/\//i, 'https://')}`;
         const homeRelayRes = await this.safeFetch(homeRelayUrl, {
@@ -8481,6 +8540,25 @@ class UniversalApiCrawler {
       const wafBypassAttemptsByHost = new Map();
       const wafTimeoutFailsByHost = new Map();
       const spaShellHitsByHost = new Map();
+      let relayRateLimited = false;
+      let specDeadlineMs = Infinity;
+      let activeRelayCount = 0;
+      const relayWaitQueue = [];
+      const acquireRelaySlot = () => new Promise((resolve) => {
+        if (activeRelayCount < 2) {
+          activeRelayCount++;
+          resolve();
+        } else {
+          relayWaitQueue.push(() => { activeRelayCount++; resolve(); });
+        }
+      });
+      const releaseRelaySlot = () => {
+        activeRelayCount = Math.max(0, activeRelayCount - 1);
+        if (relayWaitQueue.length > 0 && activeRelayCount < 2) {
+          const next = relayWaitQueue.shift();
+          if (next) next();
+        }
+      };
 
       const probeSingle = async (rawCandidateUrl, probeOpts = {}) => {
         try {
@@ -8519,10 +8597,23 @@ class UniversalApiCrawler {
             return null;
           }
 
-          const r = await this.safeFetch(u, {
+          let r = await this.safeFetch(u, {
             timeout: isExplicitUrl(u) ? 6500 : 4000,
             customHeaders
           });
+          // Fast clean-header retry when Akamai/CDN returns synthetic 201/403 Access Denied due to Sec-Ch-Ua / Accept-Language
+          if (r && (r.status === 201 || r.status === 403 || (r.ok && this.isFirewallBlocked(r)))) {
+            const cleanRetry = await this.safeFetch(u, {
+              timeout: 4500,
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8'
+              }
+            });
+            if (cleanRetry?.ok && cleanRetry.status === 200 && cleanRetry.text?.length > 250 && !this.isFirewallBlocked(cleanRetry)) {
+              r = cleanRetry;
+            }
+          }
           if (r && r.status === 0 && uHost) {
             wafTimeoutFailsByHost.set(uHost, (wafTimeoutFailsByHost.get(uHost) || 0) + 1);
           }
@@ -8547,6 +8638,11 @@ class UniversalApiCrawler {
             const isCatchAllByLength = Boolean(html && Math.abs(r.text.length - html.length) < 3000 && !h1MentionsLegal && (isCatchAllByTitle || (!candTitle.includes('privacy') && !candTitle.includes('terms') && !candTitle.includes('condition') && !candTitle.includes('policy') && !candTitle.includes('statement'))));
             const isCatchAllFallback = (html && r.text.length === html.length && r.text === html) || isCatchAllByTitle || isCatchAllByLength;
             const is404Page = lowerText.includes('<title>404') || lowerText.includes('page not found') || lowerText.includes('404 not found') || (r.status === 200 && r.text.length < 800 && lowerText.includes('error'));
+
+            // Harvest embedded legal/template links even from 200 OK SPA shell fallbacks
+            if (isCatchAllFallback && !this.isFirewallBlocked(r)) {
+              harvestLinksFromHtml(r.text, r.finalUrl || u);
+            }
 
             // Reject redirects to root homepage unless page title itself explicitly mentions legal terms
             let finalPath = '';
@@ -8781,68 +8877,90 @@ class UniversalApiCrawler {
           );
 
           const prevAttempts = wafBypassAttemptsByHost.get(uHost) || 0;
-          if (isHighPriorityPath && (isExplicitUrl(u) || (hostBypassFails < 3 && prevAttempts < 3)) && (isActivelyChallenged || (isExplicitUrl(u) && this.isFirewallBlocked(r)))) {
+          if (isHighPriorityPath && (isExplicitUrl(u) || (hostBypassFails < 3 && prevAttempts < 10)) && (isActivelyChallenged || (isExplicitUrl(u) && this.isFirewallBlocked(r)))) {
             if (!isExplicitUrl(u) && uHost) {
               wafBypassAttemptsByHost.set(uHost, prevAttempts + 1);
             }
-            // Try Gateway Relay (Jina) for high-priority or explicitly declared legal links
-            try {
-              const relayUrl = `https://r.jina.ai/${u}`;
-              let relayRes = await this.safeFetch(relayUrl, {
-                timeout: isServerlessEnv ? 9000 : 10000,
-                customHeaders: { 'Accept': 'text/plain, text/markdown' }
-              });
-              let lowerRelay = (relayRes?.text || '').toLowerCase();
-              let isRelayBlocked = !relayRes?.ok || relayRes?.status !== 200 || !relayRes?.text || relayRes?.text.length < 500 ||
-                lowerRelay.includes('target url returned error 403') ||
-                lowerRelay.includes('target url returned error 404') ||
-                lowerRelay.includes('target url returned error 503') ||
-                lowerRelay.includes('title: page not found') ||
-                lowerRelay.includes('we can’t find the page you’re looking for') ||
-                this.isFirewallBlocked(relayRes);
-
-              const relayCandTitle = (relayRes?.text?.match(/Title:\s*([^\n]+)/i)?.[1] || '').trim().toLowerCase();
-              if (homeTitle && relayCandTitle && homeTitle === relayCandTitle && !relayCandTitle.includes('privacy') && !relayCandTitle.includes('terms') && !relayCandTitle.includes('legal') && !relayCandTitle.includes('condition') && !relayCandTitle.includes('policy')) {
-                isRelayBlocked = true;
-              }
-
-              // Universal auto-fallback with ?locale=en_US only if target returned 404 on regional portal
-              const is404Relay = lowerRelay.includes('error 404') || lowerRelay.includes('page not found') || lowerRelay.includes('we can’t find the page');
-              if (isRelayBlocked && is404Relay && !u.includes('locale=') && !u.includes('lang=')) {
-                try {
-                  const retryWithLocale = u.includes('?') ? `${u}&locale=en_US` : `${u}?locale=en_US`;
-                  const retryRelayRes = await this.safeFetch(`https://r.jina.ai/${retryWithLocale}`, {
-                    timeout: isServerlessEnv ? 10000 : 12000,
+            let relayConfirmed404 = false;
+            // Try Gateway Relay (Jina) for high-priority or explicitly declared legal links (max 2 concurrent; stop if rate-limited with 429)
+            if (!relayRateLimited || isExplicitUrl(u)) {
+              let heldRelaySlot = false;
+              try {
+                await acquireRelaySlot();
+                heldRelaySlot = true;
+                if ((relayRateLimited || Date.now() > specDeadlineMs) && !isExplicitUrl(u)) {
+                  releaseRelaySlot();
+                  heldRelaySlot = false;
+                } else {
+                  const relayUrl = `https://r.jina.ai/${u}`;
+                  let relayRes = await this.safeFetch(relayUrl, {
+                    timeout: isExplicitUrl(u) ? (isServerlessEnv ? 8500 : 10000) : (isServerlessEnv ? 4500 : 6000),
                     customHeaders: { 'Accept': 'text/plain, text/markdown' }
                   });
-                  if (retryRelayRes.ok && retryRelayRes.status === 200 && retryRelayRes.text && retryRelayRes.text.length > 500) {
-                    const rLower = retryRelayRes.text.toLowerCase();
-                    if (!rLower.includes('error 404') && !rLower.includes('page not found') && !rLower.includes('we can’t find the page you’re looking for')) {
-                      relayRes = retryRelayRes;
-                      lowerRelay = rLower;
-                      isRelayBlocked = false;
+                  if (relayRes?.status === 429) {
+                    relayRateLimited = true;
+                  }
+                  let lowerRelay = (relayRes?.text || '').toLowerCase();
+                  let isRelayBlocked = !relayRes?.ok || relayRes?.status !== 200 || !relayRes?.text || relayRes?.text.length < 500 ||
+                    lowerRelay.includes('target url returned error 403') ||
+                    lowerRelay.includes('target url returned error 404') ||
+                    lowerRelay.includes('target url returned error 503') ||
+                    lowerRelay.includes('title: page not found') ||
+                    lowerRelay.includes('we can’t find the page you’re looking for') ||
+                    this.isFirewallBlocked(relayRes);
+
+                  const relayCandTitle = (relayRes?.text?.match(/Title:\s*([^\n]+)/i)?.[1] || '').trim().toLowerCase();
+                  if (homeTitle && relayCandTitle && homeTitle === relayCandTitle && !relayCandTitle.includes('privacy') && !relayCandTitle.includes('terms') && !relayCandTitle.includes('legal') && !relayCandTitle.includes('condition') && !relayCandTitle.includes('policy')) {
+                    isRelayBlocked = true;
+                  }
+
+                  // Universal auto-fallback with ?locale=en_US only if target returned 404 on regional portal
+                  const is404Relay = lowerRelay.includes('error 404') || lowerRelay.includes('page not found') || lowerRelay.includes('we can’t find the page');
+                  if (is404Relay) relayConfirmed404 = true;
+                  if (isRelayBlocked && is404Relay && !u.includes('locale=') && !u.includes('lang=')) {
+                    try {
+                      const retryWithLocale = u.includes('?') ? `${u}&locale=en_US` : `${u}?locale=en_US`;
+                      const retryRelayRes = await this.safeFetch(`https://r.jina.ai/${retryWithLocale}`, {
+                        timeout: isServerlessEnv ? 10000 : 12000,
+                        customHeaders: { 'Accept': 'text/plain, text/markdown' }
+                      });
+                      if (retryRelayRes.ok && retryRelayRes.status === 200 && retryRelayRes.text && retryRelayRes.text.length > 500) {
+                        const rLower = retryRelayRes.text.toLowerCase();
+                        if (!rLower.includes('error 404') && !rLower.includes('page not found') && !rLower.includes('we can’t find the page you’re looking for')) {
+                          relayRes = retryRelayRes;
+                          lowerRelay = rLower;
+                          isRelayBlocked = false;
+                        }
+                      }
+                    } catch { }
+                  }
+
+                  if (!isRelayBlocked) {
+                    const meta = this.extractLegalMetadata(relayRes.text, defaultTitle, u);
+                    if (meta && meta.wordCount >= 80 && !this.isCssContent(meta.content)) {
+                      const finalRelayUrlMatch = relayRes.text.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
+                      const resolvedRelayUrl = (finalRelayUrlMatch && finalRelayUrlMatch[1]) ? finalRelayUrlMatch[1].trim() : (meta.url || u);
+                      meta.isFirewallResilient = false;
+                      meta.firewallStatus = 'Authentic Origin Live Page (via Gateway Relay)';
+                      meta.source = 'gateway_relay_live';
+                      meta.url = resolvedRelayUrl;
+                      const formatted = formatAndValidateMeta(meta, resolvedRelayUrl);
+                      if (formatted) {
+                        harvestLinksFromHtml(relayRes.text, resolvedRelayUrl);
+                        return formatted;
+                      }
                     }
                   }
-                } catch { }
-              }
-
-              if (!isRelayBlocked) {
-                const meta = this.extractLegalMetadata(relayRes.text, defaultTitle, u);
-                if (meta && meta.wordCount >= 80 && !this.isCssContent(meta.content)) {
-                  const finalRelayUrlMatch = relayRes.text.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
-                  const resolvedRelayUrl = (finalRelayUrlMatch && finalRelayUrlMatch[1]) ? finalRelayUrlMatch[1].trim() : (meta.url || u);
-                  meta.isFirewallResilient = false;
-                  meta.firewallStatus = 'Authentic Origin Live Page (via Gateway Relay)';
-                  meta.source = 'gateway_relay_live';
-                  meta.url = resolvedRelayUrl;
-                  const formatted = formatAndValidateMeta(meta, resolvedRelayUrl);
-                  if (formatted) {
-                    harvestLinksFromHtml(relayRes.text, resolvedRelayUrl);
-                    return formatted;
-                  }
                 }
+              } catch { } finally {
+                if (heldRelaySlot) releaseRelaySlot();
               }
-            } catch { }
+            }
+
+            // Skip redundant Googlebot/curl retries immediately when relay already confirmed a genuine 404
+            if (relayConfirmed404 && !isExplicitUrl(u)) {
+              return null;
+            }
 
             // Fallback WAF evasion bot headers
             try {
@@ -8895,7 +9013,11 @@ class UniversalApiCrawler {
               }
             } catch { }
 
-            if (uHost) {
+            // If relay already confirmed a genuine 404 on this speculative path, skip redundant Googlebot/curl retries
+            if (relayConfirmed404 && !isExplicitUrl(u)) {
+              return null;
+            }
+            if (uHost && !relayConfirmed404) {
               wafBypassFailsByHost.set(uHost, (wafBypassFailsByHost.get(uHost) || 0) + 1);
             }
           }
@@ -8944,7 +9066,8 @@ class UniversalApiCrawler {
           else if (lPath === '/terms-of-use' || lPath === '/terms-of-use/' || lPath === '/terms-and-conditions' || lPath === '/terms-and-conditions/') score += 115;
           else if (lPath === '/terms-conditions' || lPath === '/terms-conditions/' || lPath === '/legal/terms-of-service' || lPath === '/legal/terms-and-conditions' || lPath === '/legal/terms') score += 110;
           else if (lPath === '/tos' || lPath === '/tos/' || lPath === '/terms.html') score += 105;
-          else if (lPath === '/legal/user-agreement' || lPath === '/legal/ssa' || lPath === '/legal/consumer') score += 95;
+          else if (lPath === '/legal/user-agreement' || lPath === '/legal/user_agreement' || lPath === '/legal/ssa' || lPath === '/legal/consumer') score += 95;
+          if (l.includes('user_agreement') || l.includes('user-agreement')) score += 60;
           if (l.includes('site-policy/terms') || l.includes('site/terms')) score += 50;
           if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('policies/terms') || l.includes('about/policies/terms') || l.includes('information/terms') || l.includes('loyalty/terms') || l.includes('terms-and-conditions.html') || l.includes('conditions-of-carriage')) score += 45;
           if (l.includes('terms-of-service') || l.includes('terms_of_service') || l.includes('terms-conditions') || l.includes('terms_conditions')) score += 40;
@@ -8957,10 +9080,31 @@ class UniversalApiCrawler {
         }
         return score;
       };
-      const explicitCandidates = candidates.filter(isExplicitUrl).sort((a, b) => scoreCandidate(b, docType) - scoreCandidate(a, docType));
+      const dedupeCandidates = (arr) => {
+        const originHost = (() => { try { return new URL(origin).hostname.toLowerCase(); } catch { return ''; } })();
+        const bestByKey = new Map();
+        for (const raw of arr) {
+          const clean = stripLegalTrackingParams(raw);
+          let key = clean.replace(/\/+$/, '').toLowerCase();
+          let isPrimaryHost = false;
+          try {
+            const uo = new URL(clean);
+            const normHost = uo.hostname.toLowerCase().replace(/^www\./, '');
+            const normPath = uo.pathname.replace(/\/+$/, '').toLowerCase();
+            key = `${normHost}${normPath}${uo.search.toLowerCase()}`;
+            isPrimaryHost = Boolean(originHost && uo.hostname.toLowerCase() === originHost);
+          } catch { }
+          if (!bestByKey.has(key) || isPrimaryHost) {
+            bestByKey.set(key, clean);
+          }
+        }
+        return Array.from(bestByKey.values());
+      };
+      const uniqueCandidates = dedupeCandidates(candidates);
+      const explicitCandidates = uniqueCandidates.filter(isExplicitUrl).sort((a, b) => scoreCandidate(b, docType) - scoreCandidate(a, docType));
       const explicitBatch = explicitCandidates.slice(0, 6);
       if (explicitBatch.length > 0) {
-        // Pass 1: Fast parallel direct fetch across explicit links without waiting on slow 10s Jina relays
+        // Pass 1: Fast parallel direct fetch across unique explicit links without waiting on slow 10s Jina relays
         const directExplicitResults = await Promise.all(explicitBatch.map(u => probeSingle(u, { skipRelay: true })));
         const validDirectExplicit = directExplicitResults.find(Boolean);
         if (validDirectExplicit) return validDirectExplicit;
@@ -8971,13 +9115,14 @@ class UniversalApiCrawler {
         if (validRelayExplicit) return validRelayExplicit;
       }
 
-      // 2. Parallel batched probes for conventional paths (sorted by priority score)
-      const conventionCandidates = candidates.filter(u => !isExplicitUrl(u)).sort((a, b) => scoreCandidate(b, docType) - scoreCandidate(a, docType));
+      // 2. Parallel batched probes for conventional paths (sorted by priority score, deduplicated)
+      const conventionCandidates = uniqueCandidates.filter(u => !isExplicitUrl(u)).sort((a, b) => scoreCandidate(b, docType) - scoreCandidate(a, docType));
       const targetConventions = conventionCandidates.slice(0, 32);
       const batchSize = 8;
       let candidateBest = null;
       const specStartMs = Date.now();
-      const maxSpecBudgetMs = isServerlessEnv ? 7500 : 8500;
+      const maxSpecBudgetMs = isServerlessEnv ? 11500 : 13000;
+      specDeadlineMs = specStartMs + maxSpecBudgetMs;
 
       for (let i = 0; i < targetConventions.length; i += batchSize) {
         if (Date.now() - specStartMs > maxSpecBudgetMs) break;
@@ -10092,7 +10237,7 @@ For legal notices, service questions, or administrative clarifications regarding
       const origin = parsed.origin;
       const customHeaders = options.headers || options.customHeaders || {};
 
-      // Dual-domain race (apex vs www) with 3.5s budget
+      // Dual-domain race (apex vs www) with 3s budget
       const candidateUrls = [urlStr];
       if (!parsed.hostname.startsWith('www.') && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(parsed.hostname) && !parsed.hostname.includes('localhost')) {
         const wwwUrl = new URL(urlStr);
@@ -10101,26 +10246,61 @@ For legal notices, service questions, or administrative clarifications regarding
       }
 
       let res = null;
+      let directTimedOut = false;
       try {
-        const racePromises = candidateUrls.map(cUrl => this.safeFetch(cUrl, { timeout: 3500, customHeaders }));
+        const racePromises = candidateUrls.map(cUrl => this.safeFetch(cUrl, { timeout: 3000, customHeaders }));
         const candidateResults = await Promise.allSettled(racePromises);
+        let sawResponse = false;
         for (const cr of candidateResults) {
-          if (cr.status === 'fulfilled' && cr.value?.ok && cr.value?.text?.length > 200) {
-            res = cr.value;
-            break;
+          if (cr.status === 'fulfilled' && cr.value) {
+            if (cr.value.status > 0) sawResponse = true;
+            if (cr.value.ok && cr.value.text?.length > 200) {
+              res = cr.value;
+              break;
+            }
           }
         }
+        directTimedOut = !sawResponse;
       } catch { }
 
       if (!res || !res.ok || res.status === 403 || res.status === 503 || this.isFirewallBlocked(res)) {
+        // Fast clean-header retry only when we got an HTTP response (avoids Akamai synthetic 201/403)
+        // or a single shorter retry when initial race timed out completely
+        if (!directTimedOut) {
+          try {
+            const cleanRes = await this.safeFetch(candidateUrls[candidateUrls.length - 1], {
+              timeout: 3000,
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8'
+              }
+            });
+            if (cleanRes?.ok && cleanRes.text?.length > 200 && !this.isFirewallBlocked(cleanRes)) {
+              res = cleanRes;
+            }
+          } catch { }
+        }
+      }
+
+      let triedHomeRelay = false;
+      if (!res || !res.ok || res.status === 403 || res.status === 503 || this.isFirewallBlocked(res)) {
+        triedHomeRelay = true;
         try {
           const jinaUrl = `https://r.jina.ai/${urlStr}`;
-          let jinaRes = await this.safeFetch(jinaUrl, { timeout: 8000, customHeaders: { 'Accept': 'text/plain, text/markdown' } });
-          if (!jinaRes.ok || !jinaRes.text || jinaRes.text.length < 200 || this.isFirewallBlocked(jinaRes)) {
-            jinaRes = await this.safeFetch(jinaUrl, { timeout: 8000, customHeaders: { 'X-Return-Format': 'html' } });
+          let jinaRes = await this.safeFetch(jinaUrl, { timeout: 6000, customHeaders: { 'Accept': 'text/plain, text/markdown' } });
+          const jFirstLower = (jinaRes?.text || '').toLowerCase();
+          const skipHtmlRelayRetry =
+            jinaRes?.status === 0 ||
+            jinaRes?.status === 404 ||
+            jinaRes?.status === 422 ||
+            jinaRes?.status === 429 ||
+            jFirstLower.includes('warning: target url returned error 403') ||
+            jFirstLower.includes('performing security verification');
+          if (!skipHtmlRelayRetry && (!jinaRes.ok || !jinaRes.text || jinaRes.text.length < 200 || this.isFirewallBlocked(jinaRes))) {
+            jinaRes = await this.safeFetch(jinaUrl, { timeout: 6000, customHeaders: { 'X-Return-Format': 'html' } });
           }
-          const jLower = (jinaRes.text || '').toLowerCase();
-          if (jinaRes.ok && jinaRes.text && jinaRes.text.length > 200 && !this.isFirewallBlocked(jinaRes) && !jLower.includes('<title>just a moment...</title>') && !jLower.includes('target url returned error 403')) {
+          const jLower = (jinaRes?.text || '').toLowerCase();
+          if (jinaRes?.ok && jinaRes.text && jinaRes.text.length > 200 && !this.isFirewallBlocked(jinaRes) && !jLower.includes('<title>just a moment...</title>') && !jLower.includes('target url returned error 403')) {
             res = {
               ok: true,
               status: 200,
@@ -10131,9 +10311,6 @@ For legal notices, service questions, or administrative clarifications regarding
         } catch { }
       }
 
-      if (!res) {
-        res = await this.safeFetch(urlStr, { timeout: 3500, customHeaders });
-      }
       let html = res?.ok ? res.text : '';
       let effectiveUrl = res?.finalUrl || urlStr;
 
@@ -10174,7 +10351,8 @@ For legal notices, service questions, or administrative clarifications regarding
         discoveredPages: options.discoveredPages || new Set(),
         discoveredSubdomains: options.discoveredSubdomains || new Set(),
         discoveredScriptUrls: options.discoveredScriptUrls || new Set(),
-        scriptContents: options.scriptContents || new Map()
+        scriptContents: options.scriptContents || new Map(),
+        skipHomeRelay: triedHomeRelay
       });
 
       return {
