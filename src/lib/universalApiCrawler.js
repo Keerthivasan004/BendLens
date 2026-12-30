@@ -113,10 +113,47 @@ class UniversalApiCrawler {
   static async fetchViaAlternateRelay(targetUrl, timeout = 8000) {
     try {
       const altUrl = `https://markdown.new/${targetUrl}`;
-      const res = await this.safeFetch(altUrl, {
-        timeout,
-        headers: { 'Accept': 'text/plain, text/markdown' }
+      // Share a lightweight concurrency limit (max 2) across parallel privacy/terms probes
+      // so speculative batches never burst markdown.new into HTTP 429 on serverless IPs.
+      if (!UniversalApiCrawler._altRelayState) {
+        UniversalApiCrawler._altRelayState = { active: 0, queue: [] };
+      }
+      const state = UniversalApiCrawler._altRelayState;
+      const acquire = () => new Promise((resolve) => {
+        if (state.active < 2) {
+          state.active++;
+          resolve();
+        } else {
+          state.queue.push(() => { state.active++; resolve(); });
+        }
       });
+      const release = () => {
+        state.active = Math.max(0, state.active - 1);
+        if (state.queue.length > 0 && state.active < 2) {
+          const next = state.queue.shift();
+          if (next) next();
+        }
+      };
+
+      const startMs = Date.now();
+      let res = null;
+      await acquire();
+      try {
+        res = await this.safeFetch(altUrl, {
+          timeout,
+          headers: { 'Accept': 'text/plain, text/markdown' }
+        });
+        const remaining = timeout - (Date.now() - startMs);
+        if (res?.status === 429 && remaining > 2200) {
+          await new Promise((r) => setTimeout(r, 900));
+          res = await this.safeFetch(altUrl, {
+            timeout: Math.max(1500, timeout - (Date.now() - startMs)),
+            headers: { 'Accept': 'text/plain, text/markdown' }
+          });
+        }
+      } finally {
+        release();
+      }
       if (!res?.ok || res.status !== 200 || !res.text || res.text.length < 500) {
         return { ok: false, status: res?.status || 0, text: '' };
       }
@@ -8626,13 +8663,15 @@ class UniversalApiCrawler {
       try { lPath = new URL(url).pathname.toLowerCase(); } catch { }
       const normPath = lPath.replace(/\/+$/, '');
       if (type === 'privacy') {
-        // Universal canonical paths on primary origin rank ahead of legacy/regional paths
-        if (normPath === '/privacy-policy') score += 165;
-        else if (normPath === '/privacy') score += 160;
-        else if (normPath === '/terms/privacy' || normPath === '/terms/privacy-policy') score += 158;
+        // Universal canonical paths on primary origin rank at the top, with /information/privacy.html
+        // kept inside Batch 0 so Akamai-protected airline sites resolve before relay rate limits hit.
+        if (normPath === '/privacy-policy') score += 168;
+        else if (normPath === '/privacy') score += 165;
+        else if (normPath === '/terms/privacy' || normPath === '/terms/privacy-policy') score += 163;
+        else if (normPath === '/information/privacy.html') score += 160;
         else if (normPath === '/legal/privacy-policy' || normPath === '/legal/privacy') score += 155;
+        else if (normPath === '/information/privacy') score += 150;
         else if (normPath === '/privacy_policy' || normPath === '/privacy.html') score += 145;
-        else if (normPath === '/information/privacy.html' || normPath === '/information/privacy') score += 120;
         else if (l.includes('privacystatement') || l.includes('privacy-statement')) score += 110;
         else if (l.includes('site-policy/privacy-policies') || l.includes('site/privacy')) score += 85;
         else if (l.includes('about/policies/privacy') || l.includes('policies/privacy')) score += 95;
@@ -8645,15 +8684,17 @@ class UniversalApiCrawler {
         if (l.includes('terms-of-use') || l.includes('terms-of-service')) score -= 25;
         if (l.includes('carriage')) score -= 30;
       } else {
-        // Universal canonical terms paths on primary origin rank ahead of legacy/airline paths
-        if (normPath === '/terms-of-use' || normPath === '/terms/terms-of-use') score += 170;
-        else if (normPath === '/terms-of-service' || normPath === '/terms/terms-of-service') score += 168;
-        else if (normPath === '/terms') score += 162;
-        else if (normPath === '/terms-and-conditions' || normPath === '/terms/terms-and-conditions') score += 155;
+        // Universal canonical terms paths on primary origin rank at the top, with /information/terms-and-conditions.html
+        // kept inside Batch 0 so Akamai-protected airline sites resolve before relay rate limits hit.
+        if (normPath === '/terms-of-use' || normPath === '/terms/terms-of-use') score += 172;
+        else if (normPath === '/terms-of-service' || normPath === '/terms/terms-of-service') score += 169;
+        else if (normPath === '/terms') score += 166;
+        else if (normPath === '/information/terms-and-conditions.html') score += 164;
+        else if (normPath === '/terms-and-conditions' || normPath === '/terms/terms-and-conditions') score += 160;
         else if (normPath === '/legal/terms-of-service' || normPath === '/legal/terms-of-use' || normPath === '/legal/terms-and-conditions' || normPath === '/legal/terms') score += 152;
+        else if (normPath === '/information/terms-and-conditions') score += 150;
         else if (normPath === '/terms-conditions' || normPath === '/tos' || normPath === '/terms.html') score += 140;
         else if (normPath === '/legal/user-agreement' || normPath === '/legal/user_agreement' || normPath === '/legal/ssa' || normPath === '/legal/consumer') score += 130;
-        else if (normPath === '/information/terms-and-conditions.html' || normPath === '/information/terms-and-conditions') score += 120;
         else if (normPath === '/loyalty/terms-and-conditions.html') score += 65;
         else if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('terms-of-service') || l.includes('terms_of_service')) score += 95;
         else if (l.includes('user_agreement') || l.includes('user-agreement')) score += 85;
@@ -8667,6 +8708,8 @@ class UniversalApiCrawler {
         if (l.includes('_v2') || l.includes('-v2')) score += 10;
         if (l.includes('privacy')) score -= 25;
       }
+      // Slight tie-breaker so unlocalized canonical paths stay ahead of ?locale= duplicates in Batch 0
+      if (l.includes('?locale=')) score -= 4;
       return score;
     };
 
