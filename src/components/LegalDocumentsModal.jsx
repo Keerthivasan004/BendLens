@@ -1915,7 +1915,7 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
                 </span>
               </div>
               <p className="text-xs text-muted mt-0.5">
-                No dedicated {activeTab === 'terms' ? 'Terms of Service' : 'Privacy Policy'} page was published on <strong className="text-foreground font-mono">{cleanHost}</strong>; displaying statutory compliance baseline derived from extracted domain metadata.
+                Could not retrieve a live {activeTab === 'terms' ? 'Terms of Service' : 'Privacy Policy'} page from <strong className="text-foreground font-mono">{cleanHost}</strong> from this server (the site may not publish one or its CDN/firewall blocked cloud server requests); displaying a statutory compliance baseline derived from extracted domain metadata. Running BendLens locally fetches directly from your network.
               </p>
             </div>
           </div>

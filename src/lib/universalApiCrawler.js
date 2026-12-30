@@ -79,6 +79,21 @@ class UniversalApiCrawler {
   }
 
   /**
+   * Builds headers for r.jina.ai relay calls.
+   * Identical to default anonymous headers unless JINA_API_KEY is configured in environment variables.
+   */
+  static getRelayHeaders(extra = {}) {
+    const headers = {
+      'Accept': 'text/plain, text/markdown',
+      ...extra
+    };
+    if (process.env.JINA_API_KEY) {
+      headers['Authorization'] = `Bearer ${process.env.JINA_API_KEY}`;
+    }
+    return headers;
+  }
+
+  /**
    * Translates low-level Node.js socket/TLS errors into clean, informative diagnostic messages.
    */
   static formatNetworkError(err, targetUrl) {
@@ -7927,7 +7942,7 @@ class UniversalApiCrawler {
         const homeRelayUrl = `https://r.jina.ai/${(targetUrl || origin).replace(/^http:\/\//i, 'https://')}`;
         const homeRelayRes = await this.safeFetch(homeRelayUrl, {
           timeout: 7000,
-          customHeaders: { 'Accept': 'text/plain, text/markdown' }
+          customHeaders: this.getRelayHeaders()
         });
         if (homeRelayRes?.ok && homeRelayRes.text && homeRelayRes.text.length > 300 && !this.isFirewallBlocked(homeRelayRes)) {
           const relayLower = homeRelayRes.text.toLowerCase();
@@ -8932,7 +8947,7 @@ class UniversalApiCrawler {
                   const relayUrl = `https://r.jina.ai/${u}`;
                   let relayRes = await this.safeFetch(relayUrl, {
                     timeout: isExplicitUrl(u) ? (isServerlessEnv ? 8500 : 10000) : (isServerlessEnv ? 4500 : 6000),
-                    customHeaders: { 'Accept': 'text/plain, text/markdown' }
+                    customHeaders: this.getRelayHeaders()
                   });
                   if (relayRes?.status === 429) {
                     relayRateLimited = true;
@@ -8959,7 +8974,7 @@ class UniversalApiCrawler {
                       const retryWithLocale = u.includes('?') ? `${u}&locale=en_US` : `${u}?locale=en_US`;
                       const retryRelayRes = await this.safeFetch(`https://r.jina.ai/${retryWithLocale}`, {
                         timeout: isServerlessEnv ? 10000 : 12000,
-                        customHeaders: { 'Accept': 'text/plain, text/markdown' }
+                        customHeaders: this.getRelayHeaders()
                       });
                       if (retryRelayRes.ok && retryRelayRes.status === 200 && retryRelayRes.text && retryRelayRes.text.length > 500) {
                         const rLower = retryRelayRes.text.toLowerCase();
@@ -10013,12 +10028,6 @@ ${orgName} processes personal data strictly under established legal bases:
 We enforce multi-tiered technological and organizational safeguards designed to protect personal data against unauthorized disclosure, loss, or alteration:
 
 - **Cryptographic Encryption:** Digital transmissions are secured via Transport Layer Security (TLS 1.2 / TLS 1.3) cryptographic protocols.
-- **Access Authorization Controls:** Strict role-based access control (RBAC) restricts personal record visibility exclusively to authorized personnel.
-- **Local-First & Air-Gapped Integrity:** System telemetry and automated AST analysis adhere to privacy-by-design standards with zero cloud data leakage.
-- **Retention Discipline:** Personal data is retained solely for the duration necessary to satisfy the lawful purposes outlined herein or required by law, after which it is securely expunged or anonymized.
-
----
-
 - **Authorized Service Infrastructure:** Cloud hosting providers, secure transmission services, and administrative software operating under binding confidentiality terms.
 - **Legal Mandates:** When required by applicable statutory regulations, court orders, or supervisory governmental authorities exercising legal jurisdiction.
 - **Organizational Restructuring:** In the event of an institutional reorganization, where data stewardship remains governed by this policy.
