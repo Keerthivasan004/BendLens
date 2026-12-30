@@ -94,6 +94,62 @@ class UniversalApiCrawler {
   }
 
   /**
+   * Strips YAML frontmatter injected inside "Markdown Content:\n---\n...\n---\n"
+   * by public markdown reader gateways so extracted policy prose and excerpts stay clean.
+   */
+  static stripRelayFrontmatter(rawText) {
+    if (!rawText || typeof rawText !== 'string') return rawText;
+    return rawText.replace(
+      /(Markdown Content:\s*\r?\n)---\r?\n[\s\S]*?\r?\n---\r?\n/,
+      '$1'
+    );
+  }
+
+  /**
+   * Secondary public URL-to-Markdown reader fallback (markdown.new) used ONLY when
+   * direct server fetches AND r.jina.ai are blocked, rate-limited (429), or time out.
+   * Strictly rejects WAF/challenge/placeholder pages and never fabricates content.
+   */
+  static async fetchViaAlternateRelay(targetUrl, timeout = 8000) {
+    try {
+      const altUrl = `https://markdown.new/${targetUrl}`;
+      const res = await this.safeFetch(altUrl, {
+        timeout,
+        headers: { 'Accept': 'text/plain, text/markdown' }
+      });
+      if (!res?.ok || res.status !== 200 || !res.text || res.text.length < 500) {
+        return { ok: false, status: res?.status || 0, text: '' };
+      }
+      const lower = res.text.toLowerCase();
+      const isBad =
+        lower.includes('target url returned error 403') ||
+        lower.includes('target url returned error 404') ||
+        lower.includes('target url returned error 503') ||
+        lower.includes('title: access denied') ||
+        lower.includes('title: access restricted') ||
+        lower.includes('title: page not found') ||
+        lower.includes('title: just a moment') ||
+        lower.includes('title: attention required') ||
+        lower.includes('performing security verification') ||
+        (lower.includes('powered and protected by') && res.text.length < 1000) ||
+        (lower.includes('title: converted content') && res.text.length < 1200) ||
+        (lower.includes('this page is temporarily') && res.text.length < 2000) ||
+        this.isFirewallBlocked(res);
+      if (isBad) {
+        return { ok: false, status: res.status, text: res.text, blocked: true };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: this.stripRelayFrontmatter(res.text),
+        finalUrl: res.finalUrl || targetUrl
+      };
+    } catch {
+      return { ok: false, status: 0, text: '' };
+    }
+  }
+
+  /**
    * Translates low-level Node.js socket/TLS errors into clean, informative diagnostic messages.
    */
   static formatNetworkError(err, targetUrl) {
@@ -8612,8 +8668,10 @@ class UniversalApiCrawler {
       const wafBypassAttemptsByHost = new Map();
       const wafTimeoutFailsByHost = new Map();
       const spaShellHitsByHost = new Map();
+      const jinaBlockedByHost = new Map();
       let sawFirewallBlock = false;
       let relayRateLimited = false;
+      let altRelayRateLimited = false;
       let specDeadlineMs = Infinity;
       let activeRelayCount = 0;
       const relayWaitQueue = [];
@@ -8996,36 +9054,49 @@ class UniversalApiCrawler {
               wafBypassAttemptsByHost.set(uHost, prevAttempts + 1);
             }
             let relayConfirmed404 = false;
-            // Try Gateway Relay (Jina) for high-priority or explicitly declared legal links (max 2 concurrent; stop if rate-limited with 429)
-            if (!relayRateLimited || isExplicitUrl(u)) {
+            // Try Gateway Relays (primary: r.jina.ai, secondary fallback: markdown.new) for high-priority or explicitly declared legal links.
+            // Each relay tracks its own 429 rate-limit circuit breaker so a spike on one gateway never kills production.
+            if (!relayRateLimited || !altRelayRateLimited || isExplicitUrl(u)) {
               let heldRelaySlot = false;
               try {
                 await acquireRelaySlot();
                 heldRelaySlot = true;
-                if ((relayRateLimited || Date.now() > specDeadlineMs) && !isExplicitUrl(u)) {
+                if ((relayRateLimited && altRelayRateLimited && !isExplicitUrl(u)) || (Date.now() > specDeadlineMs && !isExplicitUrl(u))) {
                   releaseRelaySlot();
                   heldRelaySlot = false;
                 } else {
-                  const relayUrl = `https://r.jina.ai/${u}`;
-                  let relayRes = await this.safeFetch(relayUrl, {
-                    timeout: isExplicitUrl(u) ? (isServerlessEnv ? 8500 : 10000) : (isServerlessEnv ? 4500 : 6000),
-                    customHeaders: this.getRelayHeaders()
-                  });
-                  if (relayRes?.status === 429) {
-                    relayRateLimited = true;
-                  }
-                  let lowerRelay = (relayRes?.text || '').toLowerCase();
-                  let isRelayBlocked = !relayRes?.ok || relayRes?.status !== 200 || !relayRes?.text || relayRes?.text.length < 500 ||
-                    lowerRelay.includes('target url returned error 403') ||
-                    lowerRelay.includes('target url returned error 404') ||
-                    lowerRelay.includes('target url returned error 503') ||
-                    lowerRelay.includes('title: page not found') ||
-                    lowerRelay.includes('we can’t find the page you’re looking for') ||
-                    this.isFirewallBlocked(relayRes);
+                  let relayRes = null;
+                  let lowerRelay = '';
+                  let isRelayBlocked = true;
+                  let relayProvider = 'r.jina.ai';
 
-                  const relayCandTitle = (relayRes?.text?.match(/Title:\s*([^\n]+)/i)?.[1] || '').trim().toLowerCase();
-                  if (homeTitle && relayCandTitle && homeTitle === relayCandTitle && !relayCandTitle.includes('privacy') && !relayCandTitle.includes('terms') && !relayCandTitle.includes('legal') && !relayCandTitle.includes('condition') && !relayCandTitle.includes('policy')) {
-                    isRelayBlocked = true;
+                  const jinaHostBlocked = (jinaBlockedByHost.get(uHost) || 0) >= 2;
+                  if ((!relayRateLimited && !jinaHostBlocked) || isExplicitUrl(u)) {
+                    const relayUrl = `https://r.jina.ai/${u}`;
+                    relayRes = await this.safeFetch(relayUrl, {
+                      timeout: isExplicitUrl(u) ? (isServerlessEnv ? 6500 : 8000) : (isServerlessEnv ? 4000 : 5000),
+                      customHeaders: this.getRelayHeaders()
+                    });
+                    if (relayRes?.status === 429) {
+                      relayRateLimited = true;
+                    }
+                    lowerRelay = (relayRes?.text || '').toLowerCase();
+                    isRelayBlocked = !relayRes?.ok || relayRes?.status !== 200 || !relayRes?.text || relayRes?.text.length < 500 ||
+                      lowerRelay.includes('target url returned error 403') ||
+                      lowerRelay.includes('target url returned error 404') ||
+                      lowerRelay.includes('target url returned error 503') ||
+                      lowerRelay.includes('title: page not found') ||
+                      lowerRelay.includes('we can’t find the page you’re looking for') ||
+                      this.isFirewallBlocked(relayRes);
+
+                    if (isRelayBlocked && uHost && (lowerRelay.includes('target url returned error 403') || lowerRelay.includes('title: access denied') || lowerRelay.includes('title: access restricted'))) {
+                      jinaBlockedByHost.set(uHost, (jinaBlockedByHost.get(uHost) || 0) + 1);
+                    }
+
+                    const relayCandTitle = (relayRes?.text?.match(/Title:\s*([^\n]+)/i)?.[1] || '').trim().toLowerCase();
+                    if (homeTitle && relayCandTitle && homeTitle === relayCandTitle && !relayCandTitle.includes('privacy') && !relayCandTitle.includes('terms') && !relayCandTitle.includes('legal') && !relayCandTitle.includes('condition') && !relayCandTitle.includes('policy')) {
+                      isRelayBlocked = true;
+                    }
                   }
 
                   // Universal auto-fallback with ?locale=en_US only if target returned 404 on regional portal
@@ -9049,13 +9120,35 @@ class UniversalApiCrawler {
                     } catch { }
                   }
 
+                  // Secondary reader relay (markdown.new) when primary relay is blocked (403/Access Denied), rate-limited (429), or timed out
+                  // Never triggered on confirmed 404 responses.
+                  if (isRelayBlocked && !relayConfirmed404 && (!altRelayRateLimited || isExplicitUrl(u))) {
+                    const altRes = await this.fetchViaAlternateRelay(
+                      u,
+                      isExplicitUrl(u) ? (isServerlessEnv ? 9000 : 10000) : (isServerlessEnv ? 7500 : 8500)
+                    );
+                    if (altRes.status === 429) {
+                      altRelayRateLimited = true;
+                    }
+                    if (altRes.ok && altRes.text && altRes.text.length >= 500) {
+                      const altTitle = (altRes.text.match(/Title:\s*([^\n]+)/i)?.[1] || '').trim().toLowerCase();
+                      const altMatchesHome = Boolean(homeTitle && altTitle && homeTitle === altTitle && !altTitle.includes('privacy') && !altTitle.includes('terms') && !altTitle.includes('legal') && !altTitle.includes('condition') && !altTitle.includes('policy'));
+                      if (!altMatchesHome) {
+                        relayRes = altRes;
+                        lowerRelay = altRes.text.toLowerCase();
+                        isRelayBlocked = false;
+                        relayProvider = 'markdown.new';
+                      }
+                    }
+                  }
+
                   if (!isRelayBlocked) {
                     const meta = this.extractLegalMetadata(relayRes.text, defaultTitle, u);
                     if (meta && meta.wordCount >= 80 && !this.isCssContent(meta.content)) {
                       const finalRelayUrlMatch = relayRes.text.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
                       const resolvedRelayUrl = (finalRelayUrlMatch && finalRelayUrlMatch[1]) ? finalRelayUrlMatch[1].trim() : (meta.url || u);
                       meta.isFirewallResilient = false;
-                      meta.firewallStatus = 'Authentic Origin Live Page (via Gateway Relay)';
+                      meta.firewallStatus = `Authentic Origin Live Page (via ${relayProvider === 'markdown.new' ? 'Secondary' : 'Gateway'} Relay)`;
                       meta.source = 'gateway_relay_live';
                       meta.url = resolvedRelayUrl;
                       const formatted = formatAndValidateMeta(meta, resolvedRelayUrl);
@@ -10499,19 +10592,14 @@ For legal notices, service questions, or administrative clarifications regarding
       if (!res || !res.ok || res.status === 403 || res.status === 503 || this.isFirewallBlocked(res)) {
         triedHomeRelay = true;
         try {
+          const homeTarget = candidateUrls[candidateUrls.length - 1];
           const jinaUrl = `https://r.jina.ai/${urlStr}`;
-          let jinaRes = await this.safeFetch(jinaUrl, { timeout: 6000, customHeaders: { 'Accept': 'text/plain, text/markdown' } });
-          const jFirstLower = (jinaRes?.text || '').toLowerCase();
-          const skipHtmlRelayRetry =
-            jinaRes?.status === 0 ||
-            jinaRes?.status === 404 ||
-            jinaRes?.status === 422 ||
-            jinaRes?.status === 429 ||
-            jFirstLower.includes('warning: target url returned error 403') ||
-            jFirstLower.includes('performing security verification');
-          if (!skipHtmlRelayRetry && (!jinaRes.ok || !jinaRes.text || jinaRes.text.length < 200 || this.isFirewallBlocked(jinaRes))) {
-            jinaRes = await this.safeFetch(jinaUrl, { timeout: 6000, customHeaders: { 'X-Return-Format': 'html' } });
-          }
+          // Race primary (r.jina.ai) and secondary (markdown.new) homepage relays in parallel so a blocked relay never adds 5-6s of serial wait
+          const [jinaSettled, altSettled] = await Promise.allSettled([
+            this.safeFetch(jinaUrl, { timeout: 4500, customHeaders: this.getRelayHeaders() }),
+            this.fetchViaAlternateRelay(homeTarget, 5000)
+          ]);
+          const jinaRes = jinaSettled.status === 'fulfilled' ? jinaSettled.value : null;
           const jLower = (jinaRes?.text || '').toLowerCase();
           if (jinaRes?.ok && jinaRes.text && jinaRes.text.length > 200 && !this.isFirewallBlocked(jinaRes) && !jLower.includes('<title>just a moment...</title>') && !jLower.includes('target url returned error 403')) {
             res = {
@@ -10519,6 +10607,13 @@ For legal notices, service questions, or administrative clarifications regarding
               status: 200,
               text: jinaRes.text,
               finalUrl: urlStr
+            };
+          } else if (altSettled.status === 'fulfilled' && altSettled.value?.ok && altSettled.value.text?.length > 300) {
+            res = {
+              ok: true,
+              status: 200,
+              text: altSettled.value.text,
+              finalUrl: homeTarget
             };
           }
         } catch { }
