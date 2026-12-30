@@ -138,11 +138,16 @@ class UniversalApiCrawler {
       if (isBad) {
         return { ok: false, status: res.status, text: res.text, blocked: true };
       }
+      const strippedAltText = this.stripRelayFrontmatter(res.text);
+      const altFinalMatch =
+        strippedAltText.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im) ||
+        strippedAltText.match(/^URL Source:\s*(https?:\/\/[^\s\r\n]+)/im);
+      const resolvedAltUrl = (altFinalMatch && altFinalMatch[1]) ? altFinalMatch[1].trim() : targetUrl;
       return {
         ok: true,
         status: 200,
-        text: this.stripRelayFrontmatter(res.text),
-        finalUrl: res.finalUrl || targetUrl
+        text: strippedAltText,
+        finalUrl: resolvedAltUrl
       };
     } catch {
       return { ok: false, status: 0, text: '' };
@@ -3897,9 +3902,14 @@ class UniversalApiCrawler {
           context.pLegalDocuments,
           new Promise(r => setTimeout(() => r(null), 8000))
         ]);
-        if (leg && (leg.privacyPolicy || leg.termsOfService || (Array.isArray(leg.policies) && leg.policies.length > 0))) {
+        if (leg && (leg.privacyPolicy || leg.termsOfService || (Array.isArray(leg.policies) && leg.policies.length > 0) || leg.firewallBlocked || leg.discoveredPrivacyUrl || leg.discoveredTermsUrl)) {
           legalDocuments = {
             hasLegalDocuments: Boolean(leg.privacyPolicy || leg.termsOfService || (leg.policies && leg.policies.length > 0)),
+            firewallBlocked: Boolean(leg.firewallBlocked),
+            privacyRetrievalStatus: leg.privacyRetrievalStatus || (leg.privacyPolicy ? 'live' : (leg.firewallBlocked ? 'firewall_blocked' : 'not_found')),
+            termsRetrievalStatus: leg.termsRetrievalStatus || (leg.termsOfService ? 'live' : (leg.firewallBlocked ? 'firewall_blocked' : 'not_found')),
+            discoveredPrivacyUrl: leg.discoveredPrivacyUrl || null,
+            discoveredTermsUrl: leg.discoveredTermsUrl || null,
             privacyPolicy: leg.privacyPolicy || null,
             termsOfService: leg.termsOfService || null,
             policies: Array.isArray(leg.policies) ? leg.policies : [],
@@ -7829,6 +7839,12 @@ class UniversalApiCrawler {
 
     const harvestLinksFromHtml = (pageHtml, pageBaseUrl) => {
       if (!pageHtml || typeof pageHtml !== 'string') return;
+      // Strip relay gateway metadata headers (Title / URL Source / Final URL) before harvesting links
+      // so a speculative candidate's own "URL Source:" line is never mistaken for an official site link.
+      const mdIdx = pageHtml.indexOf('Markdown Content:');
+      if (mdIdx !== -1 && mdIdx < 2000) {
+        pageHtml = pageHtml.slice(mdIdx + 'Markdown Content:'.length);
+      }
       const aRegex = /<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
       let m;
       while ((m = aRegex.exec(pageHtml)) !== null) {
@@ -8588,6 +8604,72 @@ class UniversalApiCrawler {
         ])
     ]));
 
+    // Shared candidate URL scoring helper so both batch probing and discoveredUrl ranking
+    // consistently prefer canonical first-party legal endpoints over legacy/hub/auxiliary paths.
+    const scoreLegalUrl = (url, type, activeOrigin = origin) => {
+      let score = 0;
+      try {
+        const uObj = new URL(url);
+        const uApex = this.getApexDomain(uObj.hostname);
+        if (targetApex && uApex === targetApex) {
+          score += 100; // First-party domains get top priority!
+        } else {
+          score -= 50;  // Third-party domains are severely downranked!
+        }
+        if (activeOrigin && uObj.hostname === new URL(activeOrigin).hostname) {
+          score += 15; // Prefer canonical active origin host (www. when bare apex is blocked/empty)
+        }
+      } catch { }
+
+      const l = String(url || '').toLowerCase();
+      let lPath = '';
+      try { lPath = new URL(url).pathname.toLowerCase(); } catch { }
+      const normPath = lPath.replace(/\/+$/, '');
+      if (type === 'privacy') {
+        // Universal canonical paths on primary origin rank ahead of legacy/regional paths
+        if (normPath === '/privacy-policy') score += 165;
+        else if (normPath === '/privacy') score += 160;
+        else if (normPath === '/terms/privacy' || normPath === '/terms/privacy-policy') score += 158;
+        else if (normPath === '/legal/privacy-policy' || normPath === '/legal/privacy') score += 155;
+        else if (normPath === '/privacy_policy' || normPath === '/privacy.html') score += 145;
+        else if (normPath === '/information/privacy.html' || normPath === '/information/privacy') score += 120;
+        else if (l.includes('privacystatement') || l.includes('privacy-statement')) score += 110;
+        else if (l.includes('site-policy/privacy-policies') || l.includes('site/privacy')) score += 85;
+        else if (l.includes('about/policies/privacy') || l.includes('policies/privacy')) score += 95;
+        else if (l.includes('privacy-policy') || l.includes('privacy_policy')) score += 80;
+        else if (normPath.endsWith('/privacy')) score += 70;
+        else if (l.includes('/privacy/') || l.includes('/privacy')) score += 50;
+        else if (l.includes('privacy-notice') || l.includes('privacy_notice')) score += 60;
+        if (l.includes('ub-privacy') || l.includes('dpa') || l.includes('brazil') || l.includes('addendum') || l.includes('employee') || l.includes('candidate')) score -= 45;
+        if (l.includes('privacyprefs') || l.includes('ad-preferences') || l.includes('cookie-settings') || l.includes('cookies')) score -= 60;
+        if (l.includes('terms-of-use') || l.includes('terms-of-service')) score -= 25;
+        if (l.includes('carriage')) score -= 30;
+      } else {
+        // Universal canonical terms paths on primary origin rank ahead of legacy/airline paths
+        if (normPath === '/terms-of-use' || normPath === '/terms/terms-of-use') score += 170;
+        else if (normPath === '/terms-of-service' || normPath === '/terms/terms-of-service') score += 168;
+        else if (normPath === '/terms') score += 162;
+        else if (normPath === '/terms-and-conditions' || normPath === '/terms/terms-and-conditions') score += 155;
+        else if (normPath === '/legal/terms-of-service' || normPath === '/legal/terms-of-use' || normPath === '/legal/terms-and-conditions' || normPath === '/legal/terms') score += 152;
+        else if (normPath === '/terms-conditions' || normPath === '/tos' || normPath === '/terms.html') score += 140;
+        else if (normPath === '/legal/user-agreement' || normPath === '/legal/user_agreement' || normPath === '/legal/ssa' || normPath === '/legal/consumer') score += 130;
+        else if (normPath === '/information/terms-and-conditions.html' || normPath === '/information/terms-and-conditions') score += 120;
+        else if (normPath === '/loyalty/terms-and-conditions.html') score += 65;
+        else if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('terms-of-service') || l.includes('terms_of_service')) score += 95;
+        else if (l.includes('user_agreement') || l.includes('user-agreement')) score += 85;
+        else if (l.includes('site-policy/terms') || l.includes('site/terms') || l.includes('policies/terms') || l.includes('about/policies/terms')) score += 80;
+        else if (l.includes('terms-and-conditions') || l.includes('terms_and_conditions') || l.includes('terms-conditions') || l.includes('terms_conditions')) score += 75;
+        else if (l.includes('conditions-of-carriage')) score += 65;
+        else if (normPath.endsWith('/terms')) score += 60;
+        else if (l.includes('/terms/') || l.includes('/terms')) score += 45;
+        else if (l.includes('website-policy') || l.includes('disclaimer')) score += 25;
+        if (l.includes('/loyalty/') || l.includes('/careers/') || l.includes('/candidate') || l.includes('/instructor') || l.includes('/affiliate') || l.includes('/vendor') || l.includes('/promotions') || l.includes('/genai') || l.includes('/beta') || l.includes('/events') || l.includes('/po/') || l.includes('/msa') || l.includes('/dpa') || l.includes('/mnda') || l.includes('/upro') || l.includes('/corpu')) score -= 60;
+        if (l.includes('_v2') || l.includes('-v2')) score += 10;
+        if (l.includes('privacy')) score -= 25;
+      }
+      return score;
+    };
+
     const tryFetchCandidates = async (candidates, docType, defaultTitle) => {
       const isServerlessEnv = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
       const normalizeExplicitKey = (u) => {
@@ -8642,8 +8724,32 @@ class UniversalApiCrawler {
         }
 
         // Universal title normalization for ANY website when title is a brand slogan or missing, strictly requiring a relevant legal URL
+        // AND genuine legal policy body text (prevents homepages/course catalogs returned under soft-404 redirects from being renamed as legal docs).
         if (!isTitleRelevant) {
           if (!isUrlRelevant || meta.wordCount < 500) {
+            return null;
+          }
+          const privacySignals = [
+            'personal data', 'personal information', 'information we collect', 'data controller',
+            'data protection', 'cookies', 'third parties', 'third-party', 'gdpr', 'ccpa',
+            'opt-out', 'opt out', 'privacy rights', 'security measures', 'retain your',
+            'data retention', 'children\'s privacy', 'changes to this privacy', 'privacy policy',
+            'privacy notice', 'privacy statement', 'processing of personal', 'contact us regarding'
+          ];
+          const termsSignals = [
+            'limitation of liability', 'intellectual property', 'indemnif', 'governing law',
+            'dispute resolution', 'arbitration', 'termination', 'disclaimer of warranties',
+            'warranties', 'binding agreement', 'user content', 'license to use', 'prohibited',
+            'jurisdiction', 'severability', 'entire agreement', 'terms of use', 'terms of service',
+            'terms and conditions', 'acceptable use', 'liability for'
+          ];
+          const signals = docType === 'privacy' ? privacySignals : termsSignals;
+          let matchedSignals = 0;
+          for (const sig of signals) {
+            if (lowerContent.includes(sig)) matchedSignals++;
+            if (matchedSignals >= 3) break;
+          }
+          if (matchedSignals < 3) {
             return null;
           }
           const entity = this.getEntityName(targetUrl || origin, projectName);
@@ -8753,7 +8859,13 @@ class UniversalApiCrawler {
             wafTimeoutFailsByHost.set(uHost, (wafTimeoutFailsByHost.get(uHost) || 0) + 1);
           }
           const lowerText = (r?.text || '').toLowerCase();
-          const homeTitle = (html && typeof html === 'string') ? (html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').trim().toLowerCase() : '';
+          const homeTitle = (html && typeof html === 'string')
+            ? (
+                html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] ||
+                html.match(/^Title:\s*([^\r\n]+)/im)?.[1] ||
+                ''
+              ).trim().toLowerCase()
+            : '';
           if (r.ok && r.status === 200 && r.text && r.text.length > 250) {
             // Reject CSS, JavaScript, image, or font Content-Types
             const ct = (r.contentType || '').toLowerCase();
@@ -8973,8 +9085,8 @@ class UniversalApiCrawler {
             }
           }
 
-          // Trailing slash retry for WordPress or permalink structures
-          if (!isExplicitUrl(u) && !u.endsWith('/') && !u.endsWith('.html')) {
+          // Trailing slash retry for WordPress or permalink structures (never append '/' after query strings or hashes)
+          if (!isExplicitUrl(u) && !u.endsWith('/') && !u.endsWith('.html') && !u.includes('?') && !u.includes('#')) {
             const slashUrl = u + '/';
             const slashRes = await this.safeFetch(slashUrl, {
               timeout: 2500,
@@ -8985,23 +9097,27 @@ class UniversalApiCrawler {
               if (!ct.includes('css') && !ct.includes('javascript') && !this.isCssContent(slashRes.text)) {
                 const lowerText = slashRes.text.toLowerCase();
                 const is404 = lowerText.includes('<title>404') || lowerText.includes('page not found');
+                const slashFinalUrl = slashRes.finalUrl || slashUrl;
+                let slashFinalPath = '';
+                try { slashFinalPath = new URL(slashFinalUrl).pathname; } catch { }
                 const hasTerms = docType === 'privacy'
                   ? (lowerText.includes('privacy') || lowerText.includes('personal data') || lowerText.includes('data protection'))
                   : (lowerText.includes('terms') || lowerText.includes('condition') || lowerText.includes('agreement'));
                 const candTitle = (slashRes.text.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').trim().toLowerCase();
                 const titleMentionsLegal = candTitle.includes('privacy') || candTitle.includes('terms') || candTitle.includes('policy') || candTitle.includes('condition') || candTitle.includes('legal') || candTitle.includes('statement') || candTitle.includes('agreement');
-                const slashLower = slashUrl.toLowerCase();
+                const isSlashRedirectToHome = (slashFinalPath === '/' || slashFinalPath === '') && !titleMentionsLegal;
+                const slashLower = slashFinalUrl.toLowerCase();
                 const urlMentionsLegal = slashLower.includes('privacy') || slashLower.includes('terms') || slashLower.includes('legal') || slashLower.includes('policies') || slashLower.includes('condition') || slashLower.includes('disclaimer') || slashLower.includes('tos');
                 const isAuthenticLegal = titleMentionsLegal || urlMentionsLegal || isExplicitUrl(slashUrl);
-                if (!is404 && hasTerms && isAuthenticLegal && !this.isFirewallBlocked(slashRes)) {
-                  const meta = this.extractLegalMetadata(slashRes.text, defaultTitle, slashUrl);
+                if (!is404 && !isSlashRedirectToHome && hasTerms && isAuthenticLegal && !this.isFirewallBlocked(slashRes)) {
+                  const meta = this.extractLegalMetadata(slashRes.text, defaultTitle, slashFinalUrl);
                   if (meta && meta.wordCount >= 80 && !this.isCssContent(meta.content)) {
                     meta.isFirewallResilient = false;
                     meta.source = 'origin_live';
-                    meta.url = slashUrl.startsWith('http://') && !slashUrl.includes('localhost') ? slashUrl.replace(/^http:\/\//i, 'https://') : slashUrl;
-                    const formatted = formatAndValidateMeta(meta, slashUrl);
+                    meta.url = slashFinalUrl.startsWith('http://') && !slashFinalUrl.includes('localhost') ? slashFinalUrl.replace(/^http:\/\//i, 'https://') : slashFinalUrl;
+                    const formatted = formatAndValidateMeta(meta, meta.url);
                     if (formatted) {
-                      harvestLinksFromHtml(slashRes.text, slashUrl);
+                      harvestLinksFromHtml(slashRes.text, meta.url);
                       return formatted;
                     }
                   }
@@ -9131,11 +9247,27 @@ class UniversalApiCrawler {
                       altRelayRateLimited = true;
                     }
                     if (altRes.ok && altRes.text && altRes.text.length >= 500) {
+                      const altLower = altRes.text.toLowerCase();
+                      const altBlocked =
+                        altLower.includes('target url returned error 403') ||
+                        altLower.includes('target url returned error 404') ||
+                        altLower.includes('target url returned error 503') ||
+                        altLower.includes('title: page not found') ||
+                        altLower.includes('title: just a moment...') ||
+                        altLower.includes('title: access denied') ||
+                        altLower.includes('title: access restricted') ||
+                        altLower.includes('we can’t find the page you’re looking for') ||
+                        this.isFirewallBlocked(altRes);
                       const altTitle = (altRes.text.match(/Title:\s*([^\n]+)/i)?.[1] || '').trim().toLowerCase();
                       const altMatchesHome = Boolean(homeTitle && altTitle && homeTitle === altTitle && !altTitle.includes('privacy') && !altTitle.includes('terms') && !altTitle.includes('legal') && !altTitle.includes('condition') && !altTitle.includes('policy'));
-                      if (!altMatchesHome) {
+                      if (!altBlocked) {
+                        // Even when a secondary relay returns an SPA shell/hub with the generic homepage title,
+                        // still harvest authentic legal links published in its sidebar/footer.
+                        harvestLinksFromHtml(altRes.text, altRes.finalUrl || u);
+                      }
+                      if (!altBlocked && !altMatchesHome) {
                         relayRes = altRes;
-                        lowerRelay = altRes.text.toLowerCase();
+                        lowerRelay = altLower;
                         isRelayBlocked = false;
                         relayProvider = 'markdown.new';
                       }
@@ -9233,64 +9365,7 @@ class UniversalApiCrawler {
       };
 
       // 1. Prioritized URL scoring (specific agreement paths take top priority over generic hubs)
-      const scoreCandidate = (url, type = docType) => {
-        let score = 0;
-        try {
-          const uObj = new URL(url);
-          const uApex = this.getApexDomain(uObj.hostname);
-          if (targetApex && uApex === targetApex) {
-            score += 100; // First-party domains get top priority!
-          } else {
-            score -= 50;  // Third-party domains are severely downranked!
-          }
-          if (canonicalProbeOrigin && uObj.hostname === new URL(canonicalProbeOrigin).hostname) {
-            score += 15; // Prefer canonical active origin host (www. when bare apex is blocked/empty)
-          }
-        } catch { }
-
-        const l = url.toLowerCase();
-        let lPath = '';
-        try { lPath = new URL(url).pathname.toLowerCase(); } catch { }
-        if (type === 'privacy') {
-          // Universal canonical paths on primary origin MUST ALWAYS rank in Batch 0
-          if (lPath === '/privacy-policy' || lPath === '/privacy-policy/') score += 120;
-          else if (lPath === '/privacy' || lPath === '/privacy/') score += 115;
-          else if (lPath === '/legal/privacy-policy' || lPath === '/legal/privacy-policy/' || lPath === '/legal/privacy' || lPath === '/legal/privacy/') score += 110;
-          else if (lPath === '/privacy_policy' || lPath === '/privacy_policy/' || lPath === '/privacy.html') score += 105;
-          else if (lPath === '/information/privacy.html' || lPath === '/information/privacy' || lPath === '/terms/privacy' || lPath === '/terms/privacy/') score += 108;
-          if (l.includes('privacystatement') || l.includes('privacy-statement')) score += 85;
-          if (l.includes('site-policy/privacy-policies') || l.includes('site/privacy')) score += 50;
-          if (l.includes('terms/privacy') || l.includes('policies/privacy') || l.includes('about/policies/privacy') || l.includes('information/privacy') || l.includes('privacy.html')) score += 45;
-          if (l.includes('privacy-policy') || l.includes('privacy_policy')) score += 40;
-          if (l.endsWith('/privacy') || l.endsWith('/privacy/')) score += 35;
-          if (l.includes('/privacy/') || l.includes('/privacy')) score += 30;
-          if (l.includes('privacy-notice') || l.includes('privacy_notice')) score += 25;
-          if (l.includes('privacyprefs') || l.includes('ad-preferences') || l.includes('cookie-settings') || l.includes('cookies')) score -= 35;
-          if (l.includes('terms-of-use') || l.includes('terms-of-service')) score -= 25;
-          if (l.includes('carriage')) score -= 30;
-        } else {
-          // Universal canonical terms paths on primary origin MUST ALWAYS rank in Batch 0
-          if (lPath === '/terms' || lPath === '/terms/' || lPath === '/terms-of-service' || lPath === '/terms-of-service/') score += 120;
-          else if (lPath === '/terms-of-use' || lPath === '/terms-of-use/' || lPath === '/terms-and-conditions' || lPath === '/terms-and-conditions/') score += 115;
-          else if (lPath === '/terms-conditions' || lPath === '/terms-conditions/' || lPath === '/legal/terms-of-service' || lPath === '/legal/terms-and-conditions' || lPath === '/legal/terms') score += 110;
-          else if (lPath === '/tos' || lPath === '/tos/' || lPath === '/terms.html') score += 105;
-          else if (lPath === '/information/terms-and-conditions.html' || lPath === '/terms/terms-of-use' || lPath === '/terms/terms-of-use/') score += 118;
-          else if (lPath === '/loyalty/terms-and-conditions.html') score += 65;
-          else if (lPath === '/legal/user-agreement' || lPath === '/legal/user_agreement' || lPath === '/legal/ssa' || lPath === '/legal/consumer') score += 95;
-          if (l.includes('user_agreement') || l.includes('user-agreement')) score += 60;
-          if (l.includes('site-policy/terms') || l.includes('site/terms')) score += 50;
-          if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('policies/terms') || l.includes('about/policies/terms') || l.includes('information/terms') || l.includes('terms-and-conditions.html') || l.includes('conditions-of-carriage')) score += 45;
-          if (l.includes('terms-of-service') || l.includes('terms_of_service') || l.includes('terms-conditions') || l.includes('terms_conditions')) score += 40;
-          if (l.endsWith('/terms') || l.endsWith('/terms/') || l.includes('terms_and_cond') || l.includes('terms-and-cond')) score += 35;
-          if (l.includes('terms-and-conditions') || l.includes('terms_and_conditions') || l.includes('_terms') || l.includes('-terms')) score += 30;
-          if (l.includes('/loyalty/') || l.includes('/careers/') || l.includes('/candidate')) score -= 40;
-          if (l.includes('_v2') || l.includes('-v2')) score += 10;
-          if (l.includes('/terms/') || l.includes('/terms')) score += 25;
-          if (l.includes('website-policy') || l.includes('disclaimer')) score += 15;
-          if (l.includes('privacy')) score -= 25;
-        }
-        return score;
-      };
+      const scoreCandidate = (url, type = docType) => scoreLegalUrl(url, type, canonicalProbeOrigin);
       const dedupeCandidates = (arr) => {
         const originHost = (() => { try { return new URL(canonicalProbeOrigin).hostname.toLowerCase(); } catch { return ''; } })();
         const bestByKey = new Map();
@@ -9516,9 +9591,19 @@ class UniversalApiCrawler {
       termsOfService = externalTermsFallback;
     }
 
-    // Preserve authentic discovered first-party URLs even if cloud server requests were blocked by WAF/CDN
-    const bestDiscoveredPrivacyUrl = Array.from(discoveredPrivacyUrls).find(u => !/privacy-?prefs|cookie-?settings|ad-?preferences/i.test(u)) || null;
-    const bestDiscoveredTermsUrl = Array.from(discoveredTermsUrls).find(u => !/loyalty|career|candidate/i.test(u)) || Array.from(discoveredTermsUrls)[0] || null;
+    // Preserve authentic discovered first-party URLs ranked by canonical path score even if cloud server requests were blocked by WAF/CDN
+    const pickBestDiscoveredUrl = (urlSet, type, rejectRx) => {
+      const all = Array.from(urlSet).filter(u => {
+        if (!u || typeof u !== 'string') return false;
+        if (!/^https?:\/\//i.test(u)) return false;
+        return !rejectRx.test(u);
+      });
+      if (all.length === 0) return null;
+      all.sort((a, b) => scoreLegalUrl(b, type, canonicalProbeOrigin) - scoreLegalUrl(a, type, canonicalProbeOrigin));
+      return all[0] || null;
+    };
+    const bestDiscoveredPrivacyUrl = pickBestDiscoveredUrl(discoveredPrivacyUrls, 'privacy', /privacy-?prefs|cookie-?settings|ad-?preferences/i);
+    const bestDiscoveredTermsUrl = pickBestDiscoveredUrl(discoveredTermsUrls, 'terms', /loyalty|career|candidate/i) || pickBestDiscoveredUrl(discoveredTermsUrls, 'terms', /(?!)/);
     const privacyRetrievalStatus = privacyPolicy ? 'live' : (privacyFirewallBlocked ? 'firewall_blocked' : 'not_found');
     const termsRetrievalStatus = termsOfService ? 'live' : (termsFirewallBlocked ? 'firewall_blocked' : 'not_found');
 
@@ -9601,7 +9686,7 @@ class UniversalApiCrawler {
     return {
       hasLegalDocuments: Boolean(privacyPolicy || termsOfService || policiesList.length > 0),
       isFirewallResilient: false,
-      firewallBlocked: Boolean(privacyFirewallBlocked || termsFirewallBlocked),
+      firewallBlocked: Boolean(privacyRetrievalStatus === 'firewall_blocked' || termsRetrievalStatus === 'firewall_blocked'),
       privacyRetrievalStatus,
       termsRetrievalStatus,
       discoveredPrivacyUrl: bestDiscoveredPrivacyUrl,

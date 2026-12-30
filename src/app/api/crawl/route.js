@@ -203,6 +203,11 @@ export async function POST(request) {
 
     const compactLegalDocs = result.legalDocuments ? {
       hasLegalDocuments: Boolean(result.legalDocuments.hasLegalDocuments),
+      firewallBlocked: Boolean(result.legalDocuments.firewallBlocked),
+      privacyRetrievalStatus: result.legalDocuments.privacyRetrievalStatus || undefined,
+      termsRetrievalStatus: result.legalDocuments.termsRetrievalStatus || undefined,
+      discoveredPrivacyUrl: result.legalDocuments.discoveredPrivacyUrl || null,
+      discoveredTermsUrl: result.legalDocuments.discoveredTermsUrl || null,
       policiesCount: result.legalDocuments.policiesCount || result.legalDocuments.policies?.length || 0,
       policyHubUrls: result.legalDocuments.policyHubUrls || [],
       privacyPolicy: result.legalDocuments.privacyPolicy ? { ...result.legalDocuments.privacyPolicy, content: undefined } : null,

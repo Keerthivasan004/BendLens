@@ -622,11 +622,27 @@ class SubdomainScanner {
    * High-capacity reconnaissance returning 500-4,000+ active candidates with zero authentication.
    * Features multi-page sequential streaming and resilient exponential backoff for busy queues.
    */
-  static async getSubdomainCenterSubdomains(apexDomain, timeoutMs = 25000) {
+  static async getSubdomainCenterSubdomains(apexDomain, timeoutMs = 25000, onChunk = null) {
     if (!apexDomain) return [];
-    let effectiveBudget = Math.min(timeoutMs, 35000);
+    let effectiveBudget = Math.min(timeoutMs, isServerlessEnv ? 35000 : 60000);
     const startTime = Date.now();
     const discovered = new Set();
+
+    const recordItems = (items) => {
+      if (!Array.isArray(items) || items.length === 0) return;
+      const fresh = [];
+      for (const item of items) {
+        if (!item) continue;
+        const clean = this.canonicalize(String(item));
+        if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain)) && !discovered.has(clean)) {
+          discovered.add(clean);
+          fresh.push(clean);
+        }
+      }
+      if (fresh.length > 0 && typeof onChunk === 'function') {
+        try { onChunk(fresh); } catch (_cbErr) { }
+      }
+    };
 
     const fetchPage = async (page) => {
       const remainingTime = effectiveBudget - (Date.now() - startTime);
@@ -671,16 +687,7 @@ class SubdomainScanner {
     const p1 = await fetchPage(1);
     const page1Items = p1.items;
     let sawRateLimit = p1.rateLimited;
-    if (Array.isArray(page1Items)) {
-      for (const item of page1Items) {
-        if (item) {
-          const clean = this.canonicalize(String(item));
-          if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
-            discovered.add(clean);
-          }
-        }
-      }
-    }
+    recordItems(page1Items);
 
     // 2. Fetch pages 2..30 in paced batches (2-at-a-time when rate-limited, 3-at-a-time when healthy)
     // to harvest mega-domain perimeters (1,900 - 16,000+ subdomains) without triggering 429 bursts.
@@ -701,7 +708,7 @@ class SubdomainScanner {
     let consecutiveEmptyBatches = 0;
     for (const batch of candidateBatches) {
       if (discovered.size >= 500) {
-        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 14000 : 28000);
+        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 14000 : 45000);
       }
       if (effectiveBudget - (Date.now() - startTime) < 1200) break;
       const beforeSize = discovered.size;
@@ -713,16 +720,7 @@ class SubdomainScanner {
             sawRateLimit = true;
             batchRateLimited = true;
           }
-          if (Array.isArray(res.value.items)) {
-            for (const item of res.value.items) {
-              if (item) {
-                const clean = this.canonicalize(String(item));
-                if (clean && (clean === apexDomain || clean.endsWith('.' + apexDomain))) {
-                  discovered.add(clean);
-                }
-              }
-            }
-          }
+          recordItems(res.value.items);
         }
       }
       // Tolerate transient 503/429 busy-queue batches instead of aborting early
@@ -2140,8 +2138,17 @@ class SubdomainScanner {
 
       const tlsVerifiedSet = new Set();
 
-      // Harvest signals in parallel with bounded timeouts
-      const pSubdomainCenter = this.getSubdomainCenterSubdomains(apex, profile.subdomainCenterTimeout || 18000).then((list) => {
+      // Harvest signals in parallel with bounded timeouts (stream Subdomain Center pages live so zero fetched pages are lost on timeout)
+      const pSubdomainCenter = this.getSubdomainCenterSubdomains(
+        apex,
+        profile.subdomainCenterTimeout || 18000,
+        (chunk) => {
+          for (const item of chunk) {
+            const c = this.canonicalize(item);
+            if (c && (c === apex || c.endsWith('.' + apex))) candidateSet.add(c);
+          }
+        }
+      ).then((list) => {
         for (const item of list) {
           const c = this.canonicalize(item);
           if (c && (c === apex || c.endsWith('.' + apex))) candidateSet.add(c);
@@ -2284,7 +2291,7 @@ class SubdomainScanner {
         pChaos.then(() => (candidateSet.size >= 5000 ? new Promise((r) => setTimeout(r, 4000)) : pFastHarvest))
       ]);
       const slowWaitMs = candidateSet.size >= 5000
-        ? (profile.isServerless ? 1500 : 8000)
+        ? (profile.isServerless ? 1500 : 18000)
         : (profile.isServerless ? 12000 : 20000);
       await Promise.race([
         pAllPassive,
@@ -2297,7 +2304,7 @@ class SubdomainScanner {
       // Drain any slow passive vector that completed while DNS validation was running
       await Promise.race([
         pAllPassive,
-        new Promise((resolve) => setTimeout(resolve, 150))
+        new Promise((resolve) => setTimeout(resolve, profile.isServerless ? 150 : 2500))
       ]);
 
       // Guaranteed inclusion of cryptographically certified TLS SAN subdomains

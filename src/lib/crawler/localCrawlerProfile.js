@@ -29,7 +29,7 @@ const localCrawlerProfile = {
   activeDnsPrefixes: 950,
 
   // Passive reconnaissance timeouts (concurrent parallel execution — full mega-domain CT & SubdomainCenter budgets)
-  subdomainCenterTimeout: 28000,
+  subdomainCenterTimeout: 45000,
   alienVaultTimeout: 12000,
   certSpotterPages: 40,
   certSpotterTimeout: 14000,

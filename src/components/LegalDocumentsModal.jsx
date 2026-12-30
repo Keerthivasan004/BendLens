@@ -256,6 +256,95 @@ function sanitizeLegalMarkdown(content, cleanHost = '', targetUrl = '', docUrl =
   return text.trim();
 }
 
+/**
+ * Local per-domain persistence helpers for user-imported / pasted legal policies.
+ * Works identically on localhost, Desktop App, and production web (zero server dependency).
+ */
+function getSavedLegalStorageKey(host, docType) {
+  if (!host) return null;
+  const normHost = String(host).toLowerCase().trim().replace(/^www\./, '').replace(/[^a-z0-9.-]/g, '');
+  if (!normHost || !normHost.includes('.')) return null;
+  return `bendlens_saved_legal_${normHost}_${docType === 'terms' ? 'terms' : 'privacy'}`;
+}
+
+function loadSavedLegalDoc(host, docType) {
+  if (typeof window === 'undefined') return null;
+  const key = getSavedLegalStorageKey(host, docType);
+  if (!key) return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.content === 'string' && parsed.content.trim().length > 20) {
+      return parsed;
+    }
+  } catch { }
+  return null;
+}
+
+function persistSavedLegalDoc(host, docType, doc) {
+  if (typeof window === 'undefined') return false;
+  const key = getSavedLegalStorageKey(host, docType);
+  if (!key || !doc?.content) return false;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(doc));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeSavedLegalDoc(host, docType) {
+  if (typeof window === 'undefined') return;
+  const key = getSavedLegalStorageKey(host, docType);
+  if (!key) return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch { }
+}
+
+function extractReadableTextFromHtmlFile(rawHtml) {
+  if (!rawHtml || typeof rawHtml !== 'string') return '';
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawHtml, 'text/html');
+    doc.querySelectorAll('script, style, noscript, svg, iframe, nav, footer').forEach((el) => el.remove());
+    const root = doc.querySelector('main, article') || doc.body;
+    const lines = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t) lines.push(t);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName.toLowerCase();
+      if (/^h[1-6]$/.test(tag)) {
+        const level = Math.min(3, Number(tag[1]) || 2);
+        const headingText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (headingText) lines.push(`\n${'#'.repeat(level)} ${headingText}\n`);
+        return;
+      }
+      if (tag === 'li') {
+        const liText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (liText) lines.push(`- ${liText}`);
+        return;
+      }
+      if (tag === 'p' || tag === 'blockquote') {
+        const pText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (pText) lines.push(`\n${pText}\n`);
+        return;
+      }
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  } catch {
+    return rawHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+}
+
 export default function LegalDocumentsModal({
   isOpen,
   onClose,
@@ -274,6 +363,8 @@ export default function LegalDocumentsModal({
   const [loadError, setLoadError] = useState(null);
   const [isEditing, setIsEditing] = useState(false);
   const [customContent, setCustomContent] = useState('');
+  const [savedNotice, setSavedNotice] = useState('');
+  const importFileInputRef = useRef(null);
   const [policySearch, setPolicySearch] = useState('');
   const [policyCategory, setPolicyCategory] = useState('All');
   const [selectedPolicyUrl, setSelectedPolicyUrl] = useState(null);
@@ -638,27 +729,33 @@ export default function LegalDocumentsModal({
   const privacyDoc = useMemo(() => {
     let candidate = liveDocs?.privacyPolicy || liveDocs?.privacy || liveDocs?.privacy_policy ||
       legalDocuments?.privacyPolicy || legalDocuments?.privacy || legalDocuments?.privacy_policy;
-    
+    const savedLocal = !isBendLensTarget ? loadSavedLegalDoc(cleanHost, 'privacy') : null;
+    if (savedLocal && (!candidate || candidate.source === 'statutory_compliance_engine' || candidate.source === 'user_imported_local')) {
+      return savedLocal;
+    }
     if (candidate && candidate.content && typeof candidate.content === 'string' && candidate.content.trim().length > 50) {
       return candidate;
     }
     if (isBendLensTarget || !targetUrl) {
       return BENDLENS_PRIVACY_POLICY;
     }
-    return null;
+    return savedLocal || null;
   }, [cleanHost, isBendLensTarget, liveDocs, legalDocuments, targetUrl, normalizedTargetUrl]);
 
   const termsDoc = useMemo(() => {
     let candidate = liveDocs?.termsOfService || liveDocs?.termsOfUse || liveDocs?.terms || liveDocs?.termsAndConditions || liveDocs?.terms_of_service ||
       legalDocuments?.termsOfService || legalDocuments?.termsOfUse || legalDocuments?.terms || legalDocuments?.termsAndConditions || legalDocuments?.terms_of_service;
-    
+    const savedLocal = !isBendLensTarget ? loadSavedLegalDoc(cleanHost, 'terms') : null;
+    if (savedLocal && (!candidate || candidate.source === 'statutory_compliance_engine' || candidate.source === 'user_imported_local')) {
+      return savedLocal;
+    }
     if (candidate && candidate.content && typeof candidate.content === 'string' && candidate.content.trim().length > 50) {
       return candidate;
     }
     if (isBendLensTarget || !targetUrl) {
       return BENDLENS_TERMS_OF_SERVICE;
     }
-    return null;
+    return savedLocal || null;
   }, [cleanHost, isBendLensTarget, liveDocs, legalDocuments, targetUrl, normalizedTargetUrl]);
 
   const policiesList = useMemo(() => {
@@ -797,26 +894,72 @@ export default function LegalDocumentsModal({
     }
   }, [currentDoc, isEditing]);
 
-  // Handle saving user custom modifications
+  // Handle saving user custom modifications (persisted per-domain in localStorage for localhost & production)
   const handleSaveCustom = () => {
-    if (!customContent) return;
-    const words = customContent.split(/\s+/).filter(Boolean);
+    const trimmed = (customContent || '').trim();
+    if (!trimmed) return;
+    const docType = activeTab === 'terms' ? 'terms' : 'privacy';
+    const words = trimmed.split(/\s+/).filter(Boolean);
+    const officialUrl = currentDoc?.discoveredUrl || (currentDoc?.source !== 'statutory_compliance_engine' ? currentDoc?.url : null) || null;
     const updated = {
       ...(currentDoc || {}),
-      title: currentDoc?.title || (activeTab === 'privacy' ? `Privacy Policy - ${cleanHost}` : `Terms of Service - ${cleanHost}`),
-      content: customContent,
+      title: (currentDoc?.source !== 'statutory_compliance_engine' && currentDoc?.title)
+        ? currentDoc.title
+        : (docType === 'privacy' ? `${cleanHost} Privacy Policy` : `${cleanHost} Terms of Service`),
+      url: officialUrl || currentDoc?.url || null,
+      discoveredUrl: currentDoc?.discoveredUrl || officialUrl,
+      content: trimmed,
       wordCount: words.length,
-      charCount: customContent.length,
-      isFirewallResilient: true,
-      firewallStatus: 'Custom / Internal Policy Edited',
+      charCount: trimmed.length,
+      source: 'user_imported_local',
+      firewallBlocked: false,
+      retrievalStatus: 'saved_local',
+      isFirewallResilient: false,
+      firewallStatus: 'Saved Official Policy (Imported Locally)',
       lastUpdated: new Date().toISOString().split('T')[0]
     };
+    if (!isBendLensTarget) {
+      const ok = persistSavedLegalDoc(cleanHost, docType, updated);
+      setSavedNotice(ok ? 'Saved locally for this domain — it will load automatically next time.' : 'Updated for this session (browser storage quota reached).');
+      setTimeout(() => setSavedNotice(''), 4000);
+    }
     setLiveDocs((prev) => ({
-      ...prev,
+      ...(prev || {}),
       hasLegalDocuments: true,
-      [activeTab === 'privacy' ? 'privacyPolicy' : 'termsOfService']: updated
+      [docType === 'privacy' ? 'privacyPolicy' : 'termsOfService']: updated
     }));
     setIsEditing(false);
+  };
+
+  const handleImportPolicyFile = (event) => {
+    const file = event?.target?.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = typeof reader.result === 'string' ? reader.result : '';
+      const isHtml = /\.html?$/i.test(file.name) || /<!doctype html|<html\b/i.test(raw);
+      const extracted = isHtml ? extractReadableTextFromHtmlFile(raw) : raw.trim();
+      if (extracted) {
+        setCustomContent(extracted);
+        setIsEditing(true);
+        setSavedNotice(`Loaded ${file.name} — review and click "Save Document" to persist.`);
+        setTimeout(() => setSavedNotice(''), 5000);
+      }
+    };
+    reader.readAsText(file);
+    if (event?.target) event.target.value = '';
+  };
+
+  const handleRemoveSavedLocal = () => {
+    const docType = activeTab === 'terms' ? 'terms' : 'privacy';
+    removeSavedLegalDoc(cleanHost, docType);
+    const originalDoc = legalDocuments?.[docType === 'privacy' ? 'privacyPolicy' : 'termsOfService'] || null;
+    setLiveDocs((prev) => ({
+      ...(prev || {}),
+      [docType === 'privacy' ? 'privacyPolicy' : 'termsOfService']: originalDoc
+    }));
+    setSavedNotice('Removed locally saved copy.');
+    setTimeout(() => setSavedNotice(''), 3000);
   };
 
   // Sanitized content for raw markdown viewing and download
@@ -1492,19 +1635,43 @@ export default function LegalDocumentsModal({
               {/* Editing Mode */}
               {isEditing ? (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between p-3 rounded-xl bg-amber-500/10 border border-amber-500/25">
+                  <div className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-xl bg-amber-500/10 border border-amber-500/25">
                     <span className="text-xs font-mono text-amber-300 font-bold flex items-center gap-1.5">
                       <Edit3 className="h-3.5 w-3.5" />
                       <span>Editing {currentDoc?.title || (activeTab === 'privacy' ? 'Privacy Policy' : 'Terms of Service')} (Markdown Supported)</span>
                     </span>
-                    <button
-                      onClick={handleSaveCustom}
-                      className="btn-primary text-xs py-1.5 px-3 flex items-center gap-1.5 cursor-pointer shadow-sm"
-                    >
-                      <Save className="h-3.5 w-3.5" />
-                      <span>Save Document</span>
-                    </button>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <input
+                        ref={importFileInputRef}
+                        type="file"
+                        accept=".txt,.md,.markdown,.html,.htm"
+                        onChange={handleImportPolicyFile}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => importFileInputRef.current?.click()}
+                        className="px-2.5 py-1.5 rounded-lg text-xs font-mono font-medium text-foreground bg-surface-raised hover:bg-surface border border-border flex items-center gap-1.5 transition-colors cursor-pointer"
+                        title="Import saved policy from .txt, .md, or .html file"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5 text-brand" />
+                        <span>Import File</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSaveCustom}
+                        className="btn-primary text-xs py-1.5 px-3 flex items-center gap-1.5 cursor-pointer shadow-sm"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        <span>Save Document</span>
+                      </button>
+                    </div>
                   </div>
+                  {savedNotice && (
+                    <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs font-mono text-emerald-400">
+                      {savedNotice}
+                    </div>
+                  )}
                   <textarea
                     value={customContent}
                     onChange={(e) => setCustomContent(e.target.value)}
@@ -1565,6 +1732,27 @@ export default function LegalDocumentsModal({
                     </div>
                   )}
 
+                  {/* Saved Notice / Locally Imported Badge */}
+                  {savedNotice && (
+                    <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs font-mono text-emerald-400">
+                      {savedNotice}
+                    </div>
+                  )}
+                  {currentDoc?.source === 'user_imported_local' && (
+                    <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs flex items-center justify-between gap-3 flex-wrap">
+                      <span className="text-emerald-400 font-mono font-bold">
+                        Saved Official Policy (Imported Locally for {cleanHost})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleRemoveSavedLocal}
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-mono text-muted hover:text-foreground bg-surface-raised border border-border cursor-pointer transition-colors"
+                      >
+                        Remove Saved Copy
+                      </button>
+                    </div>
+                  )}
+
                   {/* Document View: Formatted Website View OR Raw Markdown View */}
                   {viewMode === 'formatted' ? (
                     <AuthenticWebsiteRenderer
@@ -1575,6 +1763,10 @@ export default function LegalDocumentsModal({
                       targetUrl={normalizedTargetUrl || targetUrl}
                       activeTab={activeTab}
                       onProbeLive={targetUrl && !isBendLensTarget ? () => fetchOnDemand(true) : null}
+                      onImportEdit={targetUrl && !isBendLensTarget ? () => {
+                        setCustomContent(currentDoc?.source === 'statutory_compliance_engine' ? '' : (currentDoc?.content || ''));
+                        setIsEditing(true);
+                      } : null}
                       isLoading={isLoading}
                     />
                   ) : (
@@ -1798,7 +1990,7 @@ function renderInlineWithHighlights(text, searchQuery = '', targetUrl = '', clea
  * Rich authentic website document renderer.
  * Formats headings, paragraphs, lists, tables, and blockquotes exactly like a live web publication.
  */
-function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost, targetUrl, activeTab = 'privacy', onProbeLive = null, isLoading = false }) {
+function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost, targetUrl, activeTab = 'privacy', onProbeLive = null, onImportEdit = null, isLoading = false }) {
   const isStatutoryDoc = currentDoc?.source === 'statutory_compliance_engine';
   const [showReferenceTemplate, setShowReferenceTemplate] = useState(false);
   useEffect(() => {
@@ -1963,7 +2155,7 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
                 <p className="text-xs sm:text-sm text-foreground leading-relaxed">
                   {isFirewallBlocked ? (
                     <>
-                      <strong className="font-mono">{cleanHost}</strong>&apos;s CDN/WAF firewall blocked automated cloud-server requests for its live{' '}
+                      <strong className="font-mono">{cleanHost}</strong>&apos;s CDN/WAF firewall blocked automated requests for its live{' '}
                       <strong>{activeTab === 'terms' ? 'Terms of Service' : 'Privacy Policy'}</strong>. BendLens{' '}
                       <strong>never fabricates or substitutes</strong> fake legal text as a website&apos;s official policy.
                     </>
@@ -1976,7 +2168,7 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
                   )}
                 </p>
                 <p className="text-xs text-muted leading-relaxed">
-                  Running <strong>BendLens locally / Desktop App</strong> fetches directly from your network and retrieves the live verbatim policy whenever the site permits standard browser access.
+                  Open the official page directly in your browser to view the full verbatim policy, or paste its text into BendLens using the edit/paste option in the toolbar.
                 </p>
               </div>
             </div>
@@ -1992,6 +2184,16 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
                   <span>Open Official Page</span>
                   <ExternalLink className="h-3.5 w-3.5" />
                 </a>
+              )}
+              {onImportEdit && (
+                <button
+                  type="button"
+                  onClick={onImportEdit}
+                  className="px-3.5 py-2 rounded-xl text-xs font-medium text-brand hover:bg-brand/20 bg-brand/10 border border-brand/30 flex items-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <Edit3 className="h-3.5 w-3.5" />
+                  <span>Import / Paste Official Text</span>
+                </button>
               )}
               {onProbeLive && (
                 <button

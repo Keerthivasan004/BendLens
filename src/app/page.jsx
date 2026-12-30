@@ -1972,9 +1972,9 @@ CREATE TABLE audit_logs (
                                     {privacy?.lastUpdated && (
                                       <div>Last Updated: <strong className="text-foreground">{privacy.lastUpdated}</strong></div>
                                     )}
-                                    {privacy?.url && (
+                                    {(privacy?.source === 'statutory_compliance_engine' ? privacy?.discoveredUrl : privacy?.url) && (
                                       <div className="truncate text-[10px] text-muted/80">
-                                        Path: <span className="text-brand font-mono">{privacy.url}</span>
+                                        Path: <span className="text-brand font-mono">{privacy?.source === 'statutory_compliance_engine' ? privacy.discoveredUrl : privacy.url}</span>
                                       </div>
                                     )}
                                     {(privacy?.keyClauses?.length > 0 || privacy?.clausesDetected?.length > 0) && (
@@ -2008,9 +2008,9 @@ CREATE TABLE audit_logs (
                                     <FileText className="h-3 w-3" />
                                     <span>{privacy ? 'Read Full Privacy Policy' : 'Audit Privacy Status'}</span>
                                   </button>
-                                  {getSafeLiveLegalUrl(privacy?.url) && (
+                                  {getSafeLiveLegalUrl(privacy?.source === 'statutory_compliance_engine' ? privacy?.discoveredUrl : privacy?.url) && (
                                     <a
-                                      href={getSafeLiveLegalUrl(privacy.url)}
+                                      href={getSafeLiveLegalUrl(privacy?.source === 'statutory_compliance_engine' ? privacy?.discoveredUrl : privacy?.url)}
                                       target="_blank"
                                       rel="noreferrer"
                                       className="text-[10px] text-muted hover:text-foreground flex items-center gap-1"
@@ -2063,9 +2063,9 @@ CREATE TABLE audit_logs (
                                     {terms?.lastUpdated && (
                                       <div>Last Updated: <strong className="text-foreground">{terms.lastUpdated}</strong></div>
                                     )}
-                                    {terms?.url && (
+                                    {(terms?.source === 'statutory_compliance_engine' ? terms?.discoveredUrl : terms?.url) && (
                                       <div className="truncate text-[10px] text-muted/80">
-                                        Path: <span className="text-brand font-mono">{terms.url}</span>
+                                        Path: <span className="text-brand font-mono">{terms?.source === 'statutory_compliance_engine' ? terms.discoveredUrl : terms.url}</span>
                                       </div>
                                     )}
                                     {(terms?.keyClauses?.length > 0 || terms?.clausesDetected?.length > 0) && (
@@ -2099,9 +2099,9 @@ CREATE TABLE audit_logs (
                                     <Scale className="h-3 w-3" />
                                     <span>{terms ? 'Read Full Terms of Use & Service' : 'Audit Terms Status'}</span>
                                   </button>
-                                  {getSafeLiveLegalUrl(terms?.url) && (
+                                  {getSafeLiveLegalUrl(terms?.source === 'statutory_compliance_engine' ? terms?.discoveredUrl : terms?.url) && (
                                     <a
-                                      href={getSafeLiveLegalUrl(terms.url)}
+                                      href={getSafeLiveLegalUrl(terms?.source === 'statutory_compliance_engine' ? terms?.discoveredUrl : terms?.url)}
                                       target="_blank"
                                       rel="noreferrer"
                                       className="text-[10px] text-muted hover:text-foreground flex items-center gap-1"
