@@ -244,6 +244,10 @@ function sanitizeLegalMarkdown(content, cleanHost = '', targetUrl = '', docUrl =
     }
   }
 
+  text = text.replace(
+    /(Markdown Content:\s*\r?\n)---\r?\n[\s\S]*?\r?\n---\r?\n/,
+    '$1'
+  );
   text = text.replace(/^(?:Title|URL Source|Final URL|Markdown Content|Published Time):\s*[^\r\n]*\r?\n?/gm, '').trim();
   text = text.replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, '');
   text = text.replace(/!\[[^\]]*Onetrust[^\]]*\]\([^)]+\)/gi, '');
@@ -289,12 +293,35 @@ export default function LegalDocumentsModal({
     setMounted(true);
   }, []);
 
-  // Always re-sync liveDocs when targetUrl or legalDocuments prop changes (never retain stale docs from a prior site)
+  // Only reset liveDocs when targetUrl genuinely changes, or upgrade when incoming legalDocuments has fuller content.
+  // Never overwrite already-fetched liveDocs content with a compacted/empty parent prop re-render!
+  const syncedTargetUrlRef = useRef(targetUrl);
   useEffect(() => {
-    setLiveDocs(legalDocuments || null);
-    setLoadError(null);
-    setSelectedPolicyUrl(null);
-    setPolicyCache({});
+    const targetChanged = syncedTargetUrlRef.current !== targetUrl;
+    syncedTargetUrlRef.current = targetUrl;
+    if (targetChanged) {
+      setLiveDocs(legalDocuments || null);
+      setLoadError(null);
+      setSelectedPolicyUrl(null);
+      setPolicyCache({});
+    } else if (legalDocuments) {
+      setLiveDocs((prev) => {
+        if (!prev) return legalDocuments;
+        const incomingHasP = Boolean(legalDocuments?.privacyPolicy?.content?.length > 80);
+        const incomingHasT = Boolean(legalDocuments?.termsOfService?.content?.length > 80);
+        const prevHasLiveP = Boolean(prev?.privacyPolicy?.content?.length > 80 && prev.privacyPolicy.source !== 'statutory_compliance_engine');
+        const prevHasLiveT = Boolean(prev?.termsOfService?.content?.length > 80 && prev.termsOfService.source !== 'statutory_compliance_engine');
+        if ((prevHasLiveP && !incomingHasP) || (prevHasLiveT && !incomingHasT)) {
+          return prev;
+        }
+        const incomingIsBetterP = incomingHasP && legalDocuments.privacyPolicy.source !== 'statutory_compliance_engine' && !prevHasLiveP;
+        const incomingIsBetterT = incomingHasT && legalDocuments.termsOfService.source !== 'statutory_compliance_engine' && !prevHasLiveT;
+        if (incomingIsBetterP || incomingIsBetterT || (!prev?.privacyPolicy?.content && incomingHasP) || (!prev?.termsOfService?.content && incomingHasT)) {
+          return legalDocuments;
+        }
+        return prev;
+      });
+    }
     const pLive = Boolean(
       legalDocuments?.privacyPolicy?.content?.length > 80 &&
       legalDocuments.privacyPolicy.source !== 'statutory_compliance_engine' &&
@@ -453,6 +480,7 @@ export default function LegalDocumentsModal({
     };
 
     const probeUrlDirect = async (docUrl, fallbackTitle, docType) => {
+      // 1. Primary browser relay (r.jina.ai)
       try {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 6500);
@@ -461,11 +489,29 @@ export default function LegalDocumentsModal({
           signal: ctrl.signal
         });
         clearTimeout(t);
+        if (r.ok) {
+          const text = await r.text();
+          if (!/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) && !/target url returned error 403/i.test(text)) {
+            const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
+            if (parsed) return { status: 'ok', doc: parsed };
+          }
+        }
+      } catch { }
+
+      // 2. Secondary browser relay (markdown.new) when primary relay is blocked, rate-limited (429), or times out
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 7000);
+        const r = await fetch(`https://markdown.new/${docUrl}`, {
+          headers: { 'Accept': 'text/plain, text/markdown' },
+          signal: ctrl.signal
+        });
+        clearTimeout(t);
         if (!r.ok) {
           return { status: r.status === 429 ? 'rate_limited' : 'error', doc: null };
         }
         const text = await r.text();
-        if (/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) || /target url returned error 403/i.test(text)) {
+        if (/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) || /target url returned error 403/i.test(text) || /all conversion methods failed/i.test(text)) {
           return { status: 'denied', doc: null };
         }
         const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);

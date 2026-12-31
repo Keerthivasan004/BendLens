@@ -36,6 +36,11 @@ function compactLegalDocs(ld) {
   if (!ld) return null;
   return {
     hasLegalDocuments: Boolean(ld.hasLegalDocuments),
+    firewallBlocked: Boolean(ld.firewallBlocked),
+    privacyRetrievalStatus: ld.privacyRetrievalStatus || undefined,
+    termsRetrievalStatus: ld.termsRetrievalStatus || undefined,
+    discoveredPrivacyUrl: ld.discoveredPrivacyUrl || null,
+    discoveredTermsUrl: ld.discoveredTermsUrl || null,
     policiesCount: ld.policiesCount || ld.policies?.length || 0,
     policyHubUrls: ld.policyHubUrls || [],
     privacyPolicy: ld.privacyPolicy ? { ...ld.privacyPolicy, content: undefined } : null,

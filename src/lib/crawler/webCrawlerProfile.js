@@ -19,34 +19,34 @@ const webCrawlerProfile = {
   name: 'web_production_serverless',
   isServerless: true,
 
-  // Chunk crawling budget - deep, exhaustive traversal in cloud functions
+  // Chunk crawling budget - deep, exhaustive traversal in cloud functions (safe margin inside Vercel 60s maxDuration)
   maxChunks: 1200,
-  maxCrawlDurationMs: 44000,
+  maxCrawlDurationMs: 48000,
   concurrency: 60,
 
-  // Subdomain discovery & verification limits (supports 1,000 - 30,000+ candidates without UDP packet drops)
-  dnsLookupConcurrency: 200,
+  // Subdomain discovery & verification limits (supports 1,000 - 100,000+ candidates without premature truncation)
+  dnsLookupConcurrency: 220,
   candidateTimeout: 750,
-  subdomainValidationTimeout: 25000,
-  subdomainCandidateLimit: 40000,
+  subdomainValidationTimeout: 28000,
+  subdomainCandidateLimit: 100000,
   activeDnsPrefixes: 950,
 
-  // Passive reconnaissance timeouts (concurrent parallel execution — full mega-domain CT & SubdomainCenter budgets)
-  subdomainCenterTimeout: 14000,
-  alienVaultTimeout: 7500,
-  certSpotterPages: 22,
-  certSpotterTimeout: 7000,
-  crtShTimeout: 16000,
-  hackerTargetTimeout: 3000,
-  rapidDnsTimeout: 6500,
-  chaosTimeout: 8000,
-  urlScanTimeout: 6500,
+  // Passive reconnaissance timeouts (concurrent parallel execution — calibrated for parity with local profile)
+  subdomainCenterTimeout: 22000,
+  alienVaultTimeout: 10000,
+  certSpotterPages: 30,
+  certSpotterTimeout: 11000,
+  crtShTimeout: 18000,
+  hackerTargetTimeout: 3500,
+  rapidDnsTimeout: 10000,
+  chaosTimeout: 12000,
+  urlScanTimeout: 9000,
 
-  // Stage budget calculators (ensures parity while finishing safely under 35s total, well within Vercel's 60s maxDuration)
-  canRunPhase2: (elapsed) => elapsed < 38000,
-  canRunGatewayProbes: (elapsed) => elapsed < 40000,
-  maxLegalWaitMs: (elapsed) => Math.max(6000, 44000 - elapsed),
-  maxSubdomainBudgetMs: (elapsed) => Math.max(15000, Math.min(28000, 44000 - elapsed))
+  // Stage budget calculators (ensures local/production parity safely within Vercel's 60s maxDuration)
+  canRunPhase2: (elapsed) => elapsed < 42000,
+  canRunGatewayProbes: (elapsed) => elapsed < 44000,
+  maxLegalWaitMs: (elapsed) => Math.max(6000, 48000 - elapsed),
+  maxSubdomainBudgetMs: (elapsed) => Math.max(18000, Math.min(32000, 48000 - elapsed))
 };
 
 module.exports = webCrawlerProfile;
