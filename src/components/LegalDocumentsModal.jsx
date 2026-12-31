@@ -480,7 +480,8 @@ export default function LegalDocumentsModal({
     };
 
     const probeUrlDirect = async (docUrl, fallbackTitle, docType) => {
-      // 1. Primary browser relay (r.jina.ai)
+      // Browser-side recovery only uses CORS-enabled r.jina.ai (markdown.new has no Access-Control-Allow-Origin header
+      // and is used strictly server-side in universalApiCrawler.js).
       try {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 6500);
@@ -489,29 +490,11 @@ export default function LegalDocumentsModal({
           signal: ctrl.signal
         });
         clearTimeout(t);
-        if (r.ok) {
-          const text = await r.text();
-          if (!/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) && !/target url returned error 403/i.test(text)) {
-            const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
-            if (parsed) return { status: 'ok', doc: parsed };
-          }
-        }
-      } catch { }
-
-      // 2. Secondary browser relay (markdown.new) when primary relay is blocked, rate-limited (429), or times out
-      try {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 7000);
-        const r = await fetch(`https://markdown.new/${docUrl}`, {
-          headers: { 'Accept': 'text/plain, text/markdown' },
-          signal: ctrl.signal
-        });
-        clearTimeout(t);
         if (!r.ok) {
           return { status: r.status === 429 ? 'rate_limited' : 'error', doc: null };
         }
         const text = await r.text();
-        if (/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) || /target url returned error 403/i.test(text) || /all conversion methods failed/i.test(text)) {
+        if (/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) || /target url returned error 403/i.test(text)) {
           return { status: 'denied', doc: null };
         }
         const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
