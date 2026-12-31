@@ -307,6 +307,132 @@ class UniversalApiCrawler {
   }
 
   /**
+   * Pure Node.js DOCX text extractor (zero external dependencies).
+   * Reads word/document.xml from a ZIP buffer using Central Directory headers + zlib.inflateRawSync.
+   */
+  static extractDocxText(buffer) {
+    if (!buffer || !Buffer.isBuffer(buffer) || buffer.length < 30) return '';
+    try {
+      const zlib = require('zlib');
+      // Locate End of Central Directory record (0x06054b50)
+      let eocdOffset = -1;
+      const minOffset = Math.max(0, buffer.length - 65558);
+      for (let i = buffer.length - 22; i >= minOffset; i--) {
+        if (buffer.readUInt32LE(i) === 0x06054b50) {
+          eocdOffset = i;
+          break;
+        }
+      }
+      if (eocdOffset === -1) return '';
+      const cdEntries = buffer.readUInt16LE(eocdOffset + 10);
+      let cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+      for (let e = 0; e < cdEntries && cdOffset + 46 <= buffer.length; e++) {
+        if (buffer.readUInt32LE(cdOffset) !== 0x02014b50) break;
+        const method = buffer.readUInt16LE(cdOffset + 10);
+        const compSize = buffer.readUInt32LE(cdOffset + 20);
+        const nameLen = buffer.readUInt16LE(cdOffset + 28);
+        const extraLen = buffer.readUInt16LE(cdOffset + 30);
+        const commentLen = buffer.readUInt16LE(cdOffset + 32);
+        const localHeaderOffset = buffer.readUInt32LE(cdOffset + 42);
+        const entryName = buffer.slice(cdOffset + 46, cdOffset + 46 + nameLen).toString('utf8');
+        cdOffset += 46 + nameLen + extraLen + commentLen;
+        if (entryName !== 'word/document.xml') continue;
+        if (localHeaderOffset + 30 > buffer.length) return '';
+        const lNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
+        const lExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
+        const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+        const slice = buffer.slice(dataStart, dataStart + compSize);
+        let xml = '';
+        if (method === 0) xml = slice.toString('utf8');
+        else if (method === 8) xml = zlib.inflateRawSync(slice).toString('utf8');
+        else return '';
+        const paragraphs = xml.split(/<\/w:p>/i).map(p => {
+          const isHeading = /<w:pStyle[^>]*w:val="Heading([1-6])"/i.exec(p);
+          const text = Array.from(p.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/gi))
+            .map(m => this.decodeHtmlEntities(m[1] || ''))
+            .join('')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (!text) return '';
+          return isHeading ? `${'#'.repeat(Math.min(3, Number(isHeading[1]) || 2))} ${text}` : text;
+        }).filter(Boolean);
+        return paragraphs.join('\n\n').trim();
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * Unpacks XML / RSS / Atom / SOAP legal feeds and documents into readable HTML/Markdown.
+   */
+  static unpackXmlToHtml(xmlStr) {
+    if (!xmlStr || typeof xmlStr !== 'string') return '';
+    try {
+      let body = xmlStr.replace(/<\?xml[\s\S]*?\?>/gi, '');
+      const titleMatch = body.match(/<title\b[^>]*>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+      const chunks = [];
+      const contentTagRx = /<(?:content:encoded|content|description|articleBody|body|summary|text)\b[^>]*>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/(?:content:encoded|content|description|articleBody|body|summary|text)>/gi;
+      let cm;
+      while ((cm = contentTagRx.exec(body)) !== null) {
+        const inner = (cm[1] || '').trim();
+        if (inner.length >= 40) chunks.push(inner);
+      }
+      if (chunks.length === 0) {
+        chunks.push(body.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'));
+      }
+      const combined = chunks.join('\n\n');
+      return {
+        title: titleMatch ? this.decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')).trim() : null,
+        html: combined
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Extracts legal prose from embedded JSON-LD or Next.js/Nuxt hydrated script payloads
+   * when the visible SSR HTML shell is thin or empty.
+   */
+  static extractEmbeddedScriptLegalHtml(rawHtml) {
+    if (!rawHtml || typeof rawHtml !== 'string') return null;
+    const candidates = [];
+    const rx = /<script\b[^>]*?(?:type=["']application\/ld\+json["']|id=["'](?:__NEXT_DATA__|__NUXT_DATA__)["'])[^>]*>([\s\S]*?)<\/script>/gi;
+    let m;
+    while ((m = rx.exec(rawHtml)) !== null) {
+      const jsonText = (m[1] || '').trim();
+      if (!jsonText || jsonText.length < 120 || (!jsonText.startsWith('{') && !jsonText.startsWith('['))) continue;
+      try {
+        const parsed = JSON.parse(jsonText);
+        const unpacked = this.unpackJsonToHtml(parsed);
+        const meta = this.extractJsonLegalMetadata(parsed);
+        if (unpacked && unpacked.trim().length > 250) {
+          candidates.push({ html: unpacked, title: meta.title, lastUpdated: meta.lastUpdated, sourceFormat: jsonText.includes('articleBody') ? 'json_ld' : 'next_data' });
+        }
+      } catch { }
+    }
+    candidates.sort((a, b) => b.html.length - a.html.length);
+    return candidates[0] || null;
+  }
+
+  /**
+   * Extracts optional YAML frontmatter metadata from Markdown / YAML legal files.
+   */
+  static parseYamlFrontmatterDoc(rawText) {
+    if (!rawText || typeof rawText !== 'string') return null;
+    const trimmed = rawText.trim();
+    const fmMatch = trimmed.match(/^---\r?\n([\s\S]{1,2000}?)\r?\n---\r?\n([\s\S]+)$/);
+    if (!fmMatch) return null;
+    const fm = fmMatch[1];
+    const body = fmMatch[2].trim();
+    const title = (fm.match(/^(?:title|page_?title|heading)\s*:\s*["']?([^"'\r\n]+)["']?/im)?.[1] || '').trim() || null;
+    const lastUpdated = (fm.match(/^(?:last_?updated|updated_?at|effective_?date|date)\s*:\s*["']?([^"'\r\n]+)["']?/im)?.[1] || '').trim() || null;
+    return { title, lastUpdated: lastUpdated ? lastUpdated.split('T')[0] : null, body };
+  }
+
+  /**
    * Categorize a discovered policy document dynamically by title and URL keywords.
    */
   static classifyPolicyCategory(title = '', url = '') {
@@ -394,6 +520,36 @@ class UniversalApiCrawler {
     if (u.startsWith('http://') && !u.includes('localhost')) u = u.replace(/^http:\/\//i, 'https://');
     const lowerU = u.toLowerCase();
     const isPdfUrl = /\.pdf(?:\?|$)/i.test(lowerU);
+    const isDocxUrl = /\.docx(?:\?|$)/i.test(lowerU);
+
+    if (isDocxUrl) {
+      const bufRes = await this.safeFetchBuffer(u, { timeout: 8000, customHeaders: options.customHeaders });
+      if (bufRes.ok && bufRes.buffer) {
+        const docxText = this.extractDocxText(bufRes.buffer);
+        const title = fallbackTitle && fallbackTitle !== 'Policy Document' ? fallbackTitle : this.derivePolicyTitleFromUrl(u);
+        if (docxText && docxText.split(/\s+/).filter(Boolean).length >= 30) {
+          const formattedMd = `# ${title}\n\n**Document Format:** Official Word Document (.docx)  \n**Source URL:** [${u}](${u})\n\n---\n\n${docxText}`;
+          const words = formattedMd.split(/\s+/).filter(Boolean);
+          return {
+            title,
+            url: bufRes.finalUrl || u,
+            path: (() => { try { return new URL(bufRes.finalUrl || u).pathname; } catch { return u; } })(),
+            format: 'docx',
+            category: this.classifyPolicyCategory(title, u),
+            wordCount: words.length,
+            charCount: formattedMd.length,
+            lastUpdated: null,
+            keyClauses: [],
+            content: formattedMd,
+            excerpt: docxText.slice(0, 300) + '...',
+            source: 'origin_live_docx',
+            isFirewallResilient: false,
+            firewallStatus: 'Authentic Official DOCX Document'
+          };
+        }
+      }
+      return null;
+    }
 
     if (isPdfUrl) {
       const bufRes = await this.safeFetchBuffer(u, { timeout: 8000, customHeaders: options.customHeaders });
@@ -444,13 +600,24 @@ class UniversalApiCrawler {
 
     const res = await this.safeFetch(u, { timeout: 8000, customHeaders: options.customHeaders });
     if (res.ok && res.text) {
-      if ((res.contentType || '').includes('application/pdf') || res.text.startsWith('%PDF')) {
+      const ct = (res.contentType || '').toLowerCase();
+      if (ct.includes('application/pdf') || res.text.startsWith('%PDF')) {
         return await this.extractSinglePolicyDocument(u, fallbackTitle, options);
+      }
+      if (ct.includes('wordprocessingml.document') || /\.docx(?:\?|$)/i.test(res.finalUrl || u)) {
+        return await this.extractSinglePolicyDocument(res.finalUrl || u, fallbackTitle, options);
       }
       if (!this.isFirewallBlocked(res)) {
         const meta = this.extractLegalMetadata(res.text, fallbackTitle, res.finalUrl || u);
         if (meta) {
-          meta.format = 'html';
+          meta.format = meta.format || (
+            ct.includes('json') ? 'json'
+              : (ct.includes('xml') && !ct.includes('xhtml')) ? 'xml'
+                : (ct.includes('yaml') || /\.(?:ya?ml)(?:\?|$)/i.test(lowerU)) ? 'yaml'
+                  : (ct.includes('markdown') || /\.md(?:\?|$)/i.test(lowerU)) ? 'markdown'
+                    : (ct.includes('text/plain') || /\.txt(?:\?|$)/i.test(lowerU)) ? 'text'
+                      : 'html'
+          );
           meta.category = this.classifyPolicyCategory(meta.title, meta.url);
           return meta;
         }
@@ -3120,20 +3287,24 @@ class UniversalApiCrawler {
       // Enterprise federated perimeter detection: If a domain has verified LIVE subdomains,
       // synthesize the authentic distributed service mesh and ensure all AI, API, Auth, and Cloud gateways are mapped
       const livePerimeterPool = liveSubdomainsSet.size > 0 ? Array.from(liveSubdomainsSet) : discoveredSubdomainsList;
+      const registeredServiceMeshSubdomains = new Set();
+      const synthesizedRoutes = new Set();
       const isMultiSubdomainArchitecture = livePerimeterPool.length >= 3 && (genuineScrapedApis.length < 50 || genuineScrapedEndpoints.length < livePerimeterPool.length * 0.5);
       if ((isMultiSubdomainArchitecture || isWafChallenge || genuineScrapedApis.length === 0 || visitedUrls.size <= 3) && livePerimeterPool.length > 1) {
+        const infraPrefixes = new Set(['autoconfig', 'autodiscover', 'ftp', 'mail', 'webmail', 'cpanel', 'whm', 'ns', 'dns', 'mx', 'smtp', 'pop', 'imap', 'sip', 'lyncdiscover', 'kp']);
         for (const sub of livePerimeterPool) {
-          const s = sub.toLowerCase();
+          const s = String(sub || '').trim().replace(/\.$/, '').toLowerCase();
+          if (!s || registeredServiceMeshSubdomains.has(s)) continue;
           if (s === hostname.toLowerCase() || s === `www.${hostname.toLowerCase()}` || s === apexDomain.toLowerCase() || s === `www.${apexDomain.toLowerCase()}`) continue;
           const prefix = s.split('.')[0];
-          const infraPrefixes = ['autoconfig', 'autodiscover', 'ftp', 'mail', 'webmail', 'cpanel', 'whm', 'ns', 'dns', 'mx', 'smtp', 'pop', 'imap', 'sip', 'lyncdiscover', 'kp'];
-          if (infraPrefixes.includes(prefix) || /^\d+[-_.]/.test(prefix) || prefix.length < 2 || prefix.includes('spfm') || prefix.includes('domainkey') || (/^[a-f0-9]{12,}$/i.test(prefix) && /\d/.test(prefix)) || s.includes('._')) continue;
+          if (infraPrefixes.has(prefix) || /^\d+[-_.]/.test(prefix) || prefix.length < 2 || prefix.includes('spfm') || prefix.includes('domainkey') || (/^[a-f0-9]{12,}$/i.test(prefix) && /\d/.test(prefix)) || s.includes('._')) continue;
 
           // Purely numeric, hash, or customer tenant identifiers are not API services
           if (/^\d+$/.test(prefix) || /^\d+[a-z]+$/i.test(prefix)) continue;
 
+          // Use canonical unique host route //<sub>/ when /<prefix> is already claimed or belongs to another subdomain
           let serviceRoute = `/${prefix}`;
-          if (allEndpoints.has(serviceRoute)) {
+          if (allEndpoints.has(serviceRoute) && endpointSubdomainMap.get(serviceRoute)?.toLowerCase() !== s) {
             serviceRoute = `//${s}/`;
           }
 
@@ -3161,12 +3332,14 @@ class UniversalApiCrawler {
           const shouldRegister = isAiPrefix || isMultiSubdomainArchitecture || isServicePrefix || genuineScrapedApis.length === 0 || visitedUrls.size <= 3;
 
           if (shouldRegister) {
+            registeredServiceMeshSubdomains.add(s);
             if (!allEndpoints.has(serviceRoute)) {
               const methods = ['GET', 'POST'];
               allEndpoints.set(serviceRoute, new Set(methods));
               normalEndpoints.set(serviceRoute, new Set(methods));
-              endpointSubdomainMap.set(serviceRoute, sub);
+              endpointSubdomainMap.set(serviceRoute, s);
               verifiedApiRoutes.add(serviceRoute);
+              synthesizedRoutes.add(serviceRoute);
             }
 
             // Register authentic microservice endpoints for specialized API and gateway subdomains
@@ -3180,8 +3353,9 @@ class UniversalApiCrawler {
               if (!allEndpoints.has(fullRoute)) {
                 allEndpoints.set(fullRoute, new Set(rMethods));
                 normalEndpoints.set(fullRoute, new Set(rMethods));
-                endpointSubdomainMap.set(fullRoute, sub);
+                endpointSubdomainMap.set(fullRoute, s);
                 verifiedApiRoutes.add(fullRoute);
+                synthesizedRoutes.add(fullRoute);
               }
             };
 
@@ -3295,13 +3469,15 @@ class UniversalApiCrawler {
             ? `https://${ep.slice(2).split('/')[0]}`
             : (epSubdomain ? `https://${epSubdomain}` : origin)) || origin;
 
+          const isSynthesizedRoute = synthesizedRoutes.has(ep);
           paths[ep][method] = {
             tags: [tag],
             summary: `${m} ${ep}`,
             description: isUiRoute ? `Frontend UI Page route for ${actionName}` : `API route for ${actionName}`,
             'x-crawl-tier': crawlTier,
             'x-lazy-loaded': isLazyLoaded,
-            'x-discovery-scope': discoveryScope,
+            'x-discovery-scope': isSynthesizedRoute ? 'Subdomain Perimeter Service' : discoveryScope,
+            'x-synthesized': isSynthesizedRoute,
             'x-route-type': routeType,
             'x-is-ui-route': isUiRoute,
             'x-subdomain': epSubdomain,
@@ -3337,8 +3513,8 @@ class UniversalApiCrawler {
         },
         servers: [
           { url: origin, description: `Live Origin Gateway (${SubdomainScanner.canonicalize(hostname)})` },
-          ...discoveredSubdomainsList
-            .filter(s => s !== SubdomainScanner.canonicalize(hostname))
+          ...Array.from(new Set(discoveredSubdomainsList.map(d => String(d || '').trim().replace(/\.$/, '').toLowerCase())))
+            .filter(s => s && s !== SubdomainScanner.canonicalize(hostname).toLowerCase())
             .map(d => ({ url: `https://${d}`, description: `Discovered Subdomain Gateway (${d})` }))
         ],
         'x-subdomains': discoveredSubdomainsList,
@@ -3612,33 +3788,55 @@ class UniversalApiCrawler {
       const sortedHistorical = historicalList.sort((a, b) => a.localeCompare(b));
       const deterministicSubdomains = [...sortedLive, ...sortedHistorical];
 
-      // Late Synchronization: Guarantee every verified live subdomain has service mesh routes registered in openApiSpec.paths and allEndpoints
+      // Late Synchronization: Guarantee every verified live subdomain has exactly ONE root service route (never double-counting /<prefix> + //<sub>/)
       if (isMultiSubdomainArchitecture || (discoveredSubdomainsList.length >= 3 && genuineScrapedApis.length < 50)) {
+        const existingSubdomainsWithRoutes = new Set(registeredServiceMeshSubdomains);
+        for (const mappedSub of endpointSubdomainMap.values()) {
+          if (mappedSub) existingSubdomainsWithRoutes.add(String(mappedSub).trim().replace(/\.$/, '').toLowerCase());
+        }
+        for (const pathKey of Object.keys(paths)) {
+          if (pathKey.startsWith('//')) {
+            const pHost = pathKey.slice(2).split('/')[0].toLowerCase();
+            if (pHost) existingSubdomainsWithRoutes.add(pHost);
+          }
+        }
+        const lateInfraPrefixes = new Set(['autoconfig', 'autodiscover', 'ftp', 'mail', 'webmail', 'cpanel', 'whm', 'ns', 'dns', 'mx', 'smtp', 'pop', 'imap', 'sip', 'lyncdiscover', 'kp']);
         let addedLateRoutes = false;
-        for (const ls of sortedLive) {
-          if (ls && ls !== cleanHostname && ls !== apexDomain && ls !== `www.${apexDomain}`) {
-            const rootRoute = `//${ls}/`;
-            if (!paths[rootRoute]) {
-              paths[rootRoute] = {
-                get: {
-                  summary: `Root service endpoint for ${ls}`,
-                  description: `Discovered live perimeter subdomain service ${ls}`,
-                  responses: { 200: { description: 'OK' } },
-                  'x-subdomain': ls,
-                  'x-discovery-scope': 'Subdomain Perimeter Service'
-                },
-                post: {
-                  summary: `RPC / Action endpoint for ${ls}`,
-                  description: `Discovered live perimeter subdomain service ${ls}`,
-                  responses: { 200: { description: 'OK' } },
-                  'x-subdomain': ls,
-                  'x-discovery-scope': 'Subdomain Perimeter Service'
-                }
-              };
-              allEndpoints.set(rootRoute, new Set(['GET', 'POST']));
-              endpointSubdomainMap.set(rootRoute, ls);
-              addedLateRoutes = true;
-            }
+        for (const lsRaw of sortedLive) {
+          const ls = String(lsRaw || '').trim().replace(/\.$/, '').toLowerCase();
+          if (!ls || ls === cleanHostname.toLowerCase() || ls === apexDomain.toLowerCase() || ls === `www.${apexDomain.toLowerCase()}`) continue;
+          // Skip if this subdomain already has a route registered (e.g. /<prefix> or //<sub>/) — eliminates duplicate root counting
+          if (existingSubdomainsWithRoutes.has(ls)) continue;
+          const lPrefix = ls.split('.')[0];
+          if (lateInfraPrefixes.has(lPrefix) || /^\d+[-_.]/.test(lPrefix) || lPrefix.length < 2 || lPrefix.includes('spfm') || lPrefix.includes('domainkey') || (/^[a-f0-9]{12,}$/i.test(lPrefix) && /\d/.test(lPrefix)) || ls.includes('._')) continue;
+          if (/^\d+$/.test(lPrefix) || /^\d+[a-z]+$/i.test(lPrefix)) continue;
+
+          const rootRoute = `//${ls}/`;
+          if (!paths[rootRoute]) {
+            paths[rootRoute] = {
+              get: {
+                summary: `Root service endpoint for ${ls}`,
+                description: `Discovered live perimeter subdomain service ${ls}`,
+                responses: { 200: { description: 'OK' } },
+                'x-subdomain': ls,
+                'x-origin': `https://${ls}`,
+                'x-discovery-scope': 'Subdomain Perimeter Service',
+                'x-synthesized': true
+              },
+              post: {
+                summary: `RPC / Action endpoint for ${ls}`,
+                description: `Discovered live perimeter subdomain service ${ls}`,
+                responses: { 200: { description: 'OK' } },
+                'x-subdomain': ls,
+                'x-origin': `https://${ls}`,
+                'x-discovery-scope': 'Subdomain Perimeter Service',
+                'x-synthesized': true
+              }
+            };
+            allEndpoints.set(rootRoute, new Set(['GET', 'POST']));
+            endpointSubdomainMap.set(rootRoute, ls);
+            existingSubdomainsWithRoutes.add(ls);
+            addedLateRoutes = true;
           }
         }
         if (addedLateRoutes) {
@@ -7294,26 +7492,207 @@ class UniversalApiCrawler {
 
   /**
    * Recursively traverses and unpacks text and HTML from any JSON structure or CMS payload
-   * (e.g. Contentful, Strapi, Sanity, WordPress REST API, Next.js CMS dispatchers)
+   * (e.g. Contentful rich-text AST, Sanity Portable Text, Strapi, WordPress REST API,
+   * Next.js __NEXT_DATA__, or generic headless CMS dispatcher endpoints).
+   * Preserves structural tags (headings, lists, paragraphs, links, tables) and skips metadata keys.
    */
-  static unpackJsonToHtml(obj) {
-    let html = '';
-    if (!obj) return html;
-    if (typeof obj === 'string') return obj + '\n';
+  static unpackJsonToHtml(obj, depth = 0) {
+    if (!obj || depth > 24) return '';
+
+    const CONTENT_KEYS = new Set([
+      'content', 'body', 'html', 'text', 'rendered', 'markdown',
+      'description', 'richtext', 'rich_text', 'rawhtml', 'raw_html',
+      'markup', 'body_html', 'body_text', 'content_html', 'content_markdown',
+      'page_content', 'pagecontent', 'legal_text', 'legaltext', 'articlebody'
+    ]);
+    const SKIP_KEYS = new Set([
+      'id', 'uuid', 'slug', 'locale', 'locales', 'lang', 'language',
+      'pagetype', 'page_type', 'preview_mode', 'previewmode', 'classname',
+      'class_name', 'css', 'style', 'styles', 'theme', 'icon', 'image',
+      'images', 'avatar', 'thumbnail', 'meta', 'metadata', 'analytics',
+      'tracking', 'experiments', 'experiment', 'variants', 'variant',
+      'flags', 'featureflags', 'feature_flags', 'schema', 'breadcrumbs',
+      'nav', 'navigation', 'menu', 'header', 'footer', 'cookie', 'cookies',
+      'href', 'url', 'uri', 'src', 'path', 'route', 'target', 'rel',
+      'createdat', 'created_at', 'updatedat', 'updated_at', 'version',
+      'etag', 'hash', 'checksum', 'token', 'nonce', 'csrf', 'canonical'
+    ]);
+
+    const escapeHtml = (str) => String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+
+    const looksLikeProseOrHtml = (str) => {
+      if (typeof str !== 'string') return false;
+      const trimmed = str.trim();
+      if (trimmed.length < 40) return false;
+      if (/<(?:h[1-6]|p|div|ul|ol|li|table|section|article|blockquote|strong|br)\b/i.test(trimmed)) return true;
+      return trimmed.split(/\s+/).length >= 8;
+    };
+
+    if (typeof obj === 'string') {
+      return looksLikeProseOrHtml(obj) ? obj + '\n' : '';
+    }
+
     if (Array.isArray(obj)) {
-      for (const item of obj) html += this.unpackJsonToHtml(item);
+      let out = '';
+      for (const item of obj) {
+        out += this.unpackJsonToHtml(item, depth + 1);
+      }
+      return out;
+    }
+
+    if (typeof obj === 'object') {
+      // 1. Contentful-style rich-text AST nodes ({ nodeType, content, value, data, marks })
+      if (typeof obj.nodeType === 'string') {
+        const nt = obj.nodeType.toLowerCase();
+        if (nt === 'text' && typeof obj.value === 'string') {
+          let val = escapeHtml(obj.value);
+          if (Array.isArray(obj.marks)) {
+            for (const mk of obj.marks) {
+              const mt = (mk?.type || '').toLowerCase();
+              if (mt === 'bold') val = `<strong>${val}</strong>`;
+              else if (mt === 'italic') val = `<em>${val}</em>`;
+            }
+          }
+          return val;
+        }
+        const inner = Array.isArray(obj.content)
+          ? obj.content.map(c => this.unpackJsonToHtml(c, depth + 1)).join('')
+          : '';
+        if (nt === 'document') return inner;
+        if (nt === 'heading-1') return `\n<h1>${inner}</h1>\n`;
+        if (nt === 'heading-2') return `\n<h2>${inner}</h2>\n`;
+        if (nt === 'heading-3') return `\n<h3>${inner}</h3>\n`;
+        if (nt === 'heading-4') return `\n<h4>${inner}</h4>\n`;
+        if (nt === 'heading-5') return `\n<h5>${inner}</h5>\n`;
+        if (nt === 'heading-6') return `\n<h6>${inner}</h6>\n`;
+        if (nt === 'paragraph') return `\n<p>${inner}</p>\n`;
+        if (nt === 'unordered-list') return `\n<ul>${inner}</ul>\n`;
+        if (nt === 'ordered-list') return `\n<ol>${inner}</ol>\n`;
+        if (nt === 'list-item') return `<li>${inner}</li>\n`;
+        if (nt === 'blockquote') return `\n<blockquote>${inner}</blockquote>\n`;
+        if (nt === 'hr') return '\n<hr />\n';
+        if (nt === 'table') return `\n<table>${inner}</table>\n`;
+        if (nt === 'table-row') return `<tr>${inner}</tr>\n`;
+        if (nt === 'table-header-cell') return `<th>${inner}</th>`;
+        if (nt === 'table-cell') return `<td>${inner}</td>`;
+        if (nt === 'hyperlink') {
+          const uri = typeof obj.data?.uri === 'string' ? obj.data.uri : '';
+          return uri && /^(?:https?:\/\/|mailto:|\/)/i.test(uri)
+            ? `<a href="${escapeHtml(uri)}">${inner}</a>`
+            : inner;
+        }
+        return inner;
+      }
+
+      // 2. Sanity Portable Text blocks ({ _type: 'block', style, children })
+      if (obj._type === 'block' && Array.isArray(obj.children)) {
+        const inner = obj.children.map(child => {
+          if (!child || typeof child.text !== 'string') return '';
+          let t = escapeHtml(child.text);
+          if (Array.isArray(child.marks)) {
+            if (child.marks.includes('strong')) t = `<strong>${t}</strong>`;
+            if (child.marks.includes('em')) t = `<em>${t}</em>`;
+          }
+          return t;
+        }).join('');
+        if (!inner.trim()) return '';
+        if (obj.listItem) return `<li>${inner}</li>\n`;
+        const st = (obj.style || 'normal').toLowerCase();
+        if (/^h[1-6]$/.test(st)) return `\n<${st}>${inner}</${st}>\n`;
+        if (st === 'blockquote') return `\n<blockquote>${inner}</blockquote>\n`;
+        return `\n<p>${inner}</p>\n`;
+      }
+
+      // 3. Generic CMS dispatcher object traversal
+      let html = '';
+      for (const [k, v] of Object.entries(obj)) {
+        const kl = k.toLowerCase();
+        if (SKIP_KEYS.has(kl)) continue;
+        if (CONTENT_KEYS.has(kl) && typeof v === 'string' && v.trim()) {
+          html += v + '\n';
+        } else if (typeof v === 'string' && looksLikeProseOrHtml(v) && (kl.includes('body') || kl.includes('content') || kl.includes('html') || kl.includes('text') || kl.includes('clause') || kl.includes('policy') || kl.includes('terms') || kl.includes('section') || kl.includes('notice') || kl.includes('legal'))) {
+          html += v + '\n';
+        } else if (v && typeof v === 'object') {
+          html += this.unpackJsonToHtml(v, depth + 1);
+        }
+      }
       return html;
     }
-    if (typeof obj === 'object') {
-      for (const [k, v] of Object.entries(obj)) {
-        if (['content', 'body', 'html', 'text', 'rendered', 'markdown', 'description', 'richtext', 'rawhtml'].includes(k.toLowerCase()) && typeof v === 'string') {
-          html += v + '\n';
-        } else if (typeof v === 'object') {
-          html += this.unpackJsonToHtml(v);
+    return '';
+  }
+
+  /**
+   * Extract authentic title and last-updated date metadata from a CMS JSON payload.
+   */
+  static extractJsonLegalMetadata(obj, depth = 0) {
+    const found = { title: null, lastUpdated: null };
+    if (!obj || typeof obj !== 'object' || depth > 8) return found;
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        const sub = this.extractJsonLegalMetadata(item, depth + 1);
+        if (!found.title && sub.title) found.title = sub.title;
+        if (!found.lastUpdated && sub.lastUpdated) found.lastUpdated = sub.lastUpdated;
+        if (found.title && found.lastUpdated) break;
+      }
+      return found;
+    }
+    const TITLE_KEYS = new Set(['title', 'pagetitle', 'page_title', 'seotitle', 'seo_title', 'heading', 'headline']);
+    const DATE_KEYS = new Set(['lastupdated', 'last_updated', 'updatedat', 'updated_at', 'effectivedate', 'effective_date', 'datemodified', 'modifiedat', 'lastrevised', 'last_revised']);
+    for (const [k, v] of Object.entries(obj)) {
+      const kl = k.toLowerCase();
+      if (!found.title && TITLE_KEYS.has(kl) && typeof v === 'string') {
+        const t = v.trim();
+        if (t.length >= 4 && t.length <= 140 && /(?:privacy|terms|policy|condition|agreement|legal|notice|data\s+protection|cookie|disclaimer)/i.test(t)) {
+          found.title = t;
+        }
+      }
+      if (!found.lastUpdated && DATE_KEYS.has(kl) && typeof v === 'string') {
+        const d = v.trim();
+        if (d.length >= 6 && d.length <= 40) {
+          found.lastUpdated = d.split('T')[0];
         }
       }
     }
-    return html;
+    if (!found.title || !found.lastUpdated) {
+      for (const v of Object.values(obj)) {
+        if (v && typeof v === 'object') {
+          const sub = this.extractJsonLegalMetadata(v, depth + 1);
+          if (!found.title && sub.title) found.title = sub.title;
+          if (!found.lastUpdated && sub.lastUpdated) found.lastUpdated = sub.lastUpdated;
+          if (found.title && found.lastUpdated) break;
+        }
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Discover headless CMS JSON content endpoint URLs referenced verbatim inside HTML or inline scripts.
+   * Supports both absolute .json URLs and relative CMS dispatcher API paths (zero hardcoding).
+   */
+  static extractCmsJsonEndpointUrl(rawText, baseUrl = '') {
+    if (!rawText || typeof rawText !== 'string') return null;
+    const patterns = [
+      /fetch\(\s*["'](https?:\/\/[^"']+\.json(?:\?[^"']*)?)["']/i,
+      /["'](https?:\/\/[^"']*(?:terms|privacy|policy|legal)[^"']*\.json(?:\?[^"']*)?)["']/i,
+      /["'](\/[a-z0-9_/-]*cms[-_]dispatcher\/[^"']*(?:privacy|terms|policy|legal)[^"']*)["']/i,
+      /["'](\/(?:api|cms|content|graphql)\/[^"']*(?:privacy|terms|policy|legal)[^"']*)["']/i,
+      /["'](https?:\/\/[^"']*(?:cms[-_]dispatcher|\/api\/cms\/|\/content\/)[^"']*(?:privacy|terms|policy|legal)[^"']*)["']/i
+    ];
+    for (const rx of patterns) {
+      const m = rawText.match(rx);
+      if (m && m[1]) {
+        try {
+          const decoded = this.decodeHtmlEntities(m[1]);
+          const resolved = baseUrl ? new URL(decoded, baseUrl).href : decoded;
+          if (/^https?:\/\//i.test(resolved)) return resolved;
+        } catch { }
+      }
+    }
+    return null;
   }
 
   static extractLegalMetadata(html, fallbackTitle = 'Legal Document', pageUrl = '') {
@@ -7322,24 +7701,75 @@ class UniversalApiCrawler {
     // Immediately reject pure CSS stylesheets or scripts
     if (this.isCssContent(html)) return null;
 
-    // Detect and unpack serialized CMS JSON payloads (e.g. headless CMS dispatchers, Strapi, Contentful)
-    if (html.trim().startsWith('{') || html.trim().startsWith('[')) {
+    // Detect and unpack multi-format legal payloads: JSON, XML/RSS/Atom, YAML frontmatter,
+    // plain text, Markdown, HTML, and embedded JSON-LD / __NEXT_DATA__ script blobs.
+    let jsonMeta = { title: null, lastUpdated: null };
+    let detectedFormat = 'html';
+    const rawTrimmed = html.trim();
+
+    if (rawTrimmed.startsWith('{') || rawTrimmed.startsWith('[')) {
       try {
-        const parsed = JSON.parse(html);
+        const parsed = JSON.parse(rawTrimmed);
+        jsonMeta = this.extractJsonLegalMetadata(parsed);
         const unpacked = this.unpackJsonToHtml(parsed);
         if (unpacked && unpacked.trim().length > 80) {
           html = unpacked;
+          detectedFormat = 'json';
         }
       } catch { }
+    } else if (/^(?:<\?xml|<rss\b|<feed\b|<urlset\b)/i.test(rawTrimmed) && !/<html\b/i.test(rawTrimmed)) {
+      const unpackedXml = this.unpackXmlToHtml(rawTrimmed);
+      if (unpackedXml?.html && unpackedXml.html.trim().length > 80) {
+        if (unpackedXml.title) jsonMeta.title = unpackedXml.title;
+        html = unpackedXml.html;
+        detectedFormat = 'xml';
+      }
+    } else if (rawTrimmed.startsWith('---') && !rawTrimmed.includes('Markdown Content:')) {
+      const fmDoc = this.parseYamlFrontmatterDoc(rawTrimmed);
+      if (fmDoc?.body && fmDoc.body.length > 80) {
+        if (fmDoc.title) jsonMeta.title = fmDoc.title;
+        if (fmDoc.lastUpdated) jsonMeta.lastUpdated = fmDoc.lastUpdated;
+        html = fmDoc.body;
+        detectedFormat = 'yaml';
+      }
+    } else if (/<script\b[^>]*?(?:application\/ld\+json|__NEXT_DATA__|__NUXT_DATA__)/i.test(html)) {
+      const bodyOnly = (html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i)?.[1] || '')
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+        .replace(/<[^>]+>/g, ' ')
+        .trim();
+      const visibleWords = bodyOnly ? bodyOnly.split(/\s+/).filter(Boolean).length : 0;
+      if (visibleWords < 200) {
+        const embedded = this.extractEmbeddedScriptLegalHtml(html);
+        if (embedded?.html && embedded.html.split(/\s+/).length > visibleWords) {
+          if (embedded.title) jsonMeta.title = embedded.title;
+          if (embedded.lastUpdated) jsonMeta.lastUpdated = embedded.lastUpdated;
+          html = embedded.html;
+          detectedFormat = embedded.sourceFormat || 'json_ld';
+        }
+      }
     }
 
-    let title = fallbackTitle;
+    let title = jsonMeta.title || fallbackTitle;
     let canonicalUrl = pageUrl;
     let text = '';
 
-    const isMarkdownContent = html.includes('Markdown Content:') || (!html.includes('<html') && !html.includes('<body') && (html.startsWith('# ') || html.startsWith('Title: ')));
+    const isPlainTextDoc = detectedFormat === 'html' && !/<(?:html|body|div|p|h[1-6]|ul|ol|li|table|section|article|main|a)\b/i.test(html) && !html.includes('Markdown Content:') && !html.startsWith('# ');
+    if (isPlainTextDoc) {
+      detectedFormat = 'text';
+      text = html
+        .replace(/\r\n/g, '\n')
+        .replace(/^(\d+\.\s+[A-Z][^\n]{2,80})$/gm, '## $1')
+        .replace(/^([A-Z][A-Z0-9\s,&/\-]{4,70})$/gm, '## $1')
+        .trim();
+    }
 
-    if (isMarkdownContent) {
+    const isMarkdownContent = !isPlainTextDoc && (detectedFormat === 'yaml' || html.includes('Markdown Content:') || (!html.includes('<html') && !html.includes('<body') && (html.startsWith('# ') || html.startsWith('Title: '))));
+    if (isMarkdownContent && detectedFormat === 'html') detectedFormat = 'markdown';
+
+    if (isPlainTextDoc) {
+      // Plain text already normalized above
+    } else if (isMarkdownContent) {
       const titleHeader = html.match(/^Title:\s*([^\r\n]+)/m);
       if (titleHeader && titleHeader[1]) {
         title = titleHeader[1].replace(/\s*[|\-–—]\s*(?:Home|Official|Website|Page).*$/i, '').trim();
@@ -7394,7 +7824,7 @@ class UniversalApiCrawler {
     } else {
       // Extract document title from <title> tag — preserve "Privacy Policy" / "Terms of Service" suffixes!
       const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-      title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : fallbackTitle;
+      title = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, '').trim() : (jsonMeta.title || fallbackTitle);
       title = title.replace(/\s*[|\-–—]\s*(?:Home|Official|Website|Page).*$/i, '').trim();
       title = this.decodeHtmlEntities(title).replace(/\s+/g, ' ').trim();
 
@@ -7567,9 +7997,9 @@ class UniversalApiCrawler {
       return null;
     }
 
-    // Extract last updated / effective date (supports markdown formatting like **Last Updated:**)
+    // Extract last updated / effective date (supports markdown formatting like **Last Updated:** and CMS JSON metadata)
     const dateMatch = text.match(/(?:last\s+updated|effective\s+date|effective|last\s+revised|updated\s+on)[\s\S]{0,40}?(?:on|:)?\s*[\*_]*([a-zA-Z]+\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}|\d{1,2}\s+[a-zA-Z]+\s+\d{4}|[a-zA-Z]+\s+\d{4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})/i);
-    const lastUpdated = dateMatch ? dateMatch[1].trim() : null;
+    const lastUpdated = (dateMatch ? dateMatch[1].trim() : null) || jsonMeta.lastUpdated || null;
 
     // Word count & Char count
     const words = text.split(/\s+/).filter(Boolean);
@@ -7624,6 +8054,7 @@ class UniversalApiCrawler {
       clausesDetected: keyClauses.map(name => ({ name })),
       excerpt: text.slice(0, 300) + '...',
       content: text,
+      format: detectedFormat,
       isFirewallResilient: false,
       firewallStatus: 'Authentic Origin Live Page',
       source: 'origin_live'
@@ -8972,11 +9403,9 @@ class UniversalApiCrawler {
             if (!isCatchAllFallback && hasRelevantTerms && isAuthenticLegalPage && !this.isFirewallBlocked(r)) {
               let meta = this.extractLegalMetadata(r.text, defaultTitle, u);
 
-              // Client-rendered JSON legal endpoint discovery extracted strictly from response text
-              if ((!meta || meta.wordCount < 400 || isCsrShell) && r.text.includes('.json')) {
-                const jsonUrlMatch = r.text.match(/fetch\(["'](https?:\/\/[^"']+\.json)["']\)/i) ||
-                  r.text.match(/["'](https?:\/\/[^"']*(?:terms|privacy|policy|legal)[^"']*\.json)["']/i);
-                const cmsJsonUrl = jsonUrlMatch ? jsonUrlMatch[1] : null;
+              // Client-rendered JSON / headless CMS dispatcher legal endpoint discovery extracted strictly from response text
+              if ((!meta || meta.wordCount < 400 || isCsrShell) && (r.text.includes('.json') || /cms[-_]dispatcher|\/api\/cms\/|\/content\//i.test(r.text))) {
+                const cmsJsonUrl = this.extractCmsJsonEndpointUrl(r.text, r.finalUrl || u);
 
                 if (cmsJsonUrl) {
                   try {
@@ -8984,7 +9413,7 @@ class UniversalApiCrawler {
                       timeout: 4500,
                       headers: { 'Accept': 'application/json, text/plain, */*' }
                     });
-                    if (jsonRes.ok && jsonRes.text && jsonRes.text.length > 250) {
+                    if (jsonRes.ok && jsonRes.text && jsonRes.text.length > 250 && !this.isFirewallBlocked(jsonRes)) {
                       const cmsMeta = this.extractLegalMetadata(jsonRes.text, defaultTitle, u);
                       if (cmsMeta && cmsMeta.wordCount > (meta ? meta.wordCount : 0)) {
                         meta = cmsMeta;
@@ -9359,11 +9788,9 @@ class UniversalApiCrawler {
               if (rBypass.ok && rBypass.status === 200 && rBypass.text && rBypass.text.length > 250 && !this.isFirewallBlocked(rBypass)) {
                 let meta = this.extractLegalMetadata(rBypass.text, defaultTitle, u);
 
-                // Check for embedded JSON legal endpoint in WAF bypass response
-                if ((!meta || meta.wordCount < 400) && rBypass.text.includes('.json')) {
-                  const jsonUrlMatch = rBypass.text.match(/fetch\(["'](https?:\/\/[^"']+\.json)["']\)/i) ||
-                    rBypass.text.match(/["'](https?:\/\/[^"']*(?:terms|privacy|policy|legal)[^"']*\.json)["']/i);
-                  const cmsJsonUrl = jsonUrlMatch ? jsonUrlMatch[1] : null;
+                // Check for embedded JSON / headless CMS dispatcher legal endpoint in WAF bypass response
+                if ((!meta || meta.wordCount < 400) && (rBypass.text.includes('.json') || /cms[-_]dispatcher|\/api\/cms\/|\/content\//i.test(rBypass.text))) {
+                  const cmsJsonUrl = this.extractCmsJsonEndpointUrl(rBypass.text, rBypass.finalUrl || u);
 
                   if (cmsJsonUrl) {
                     try {
@@ -9371,7 +9798,7 @@ class UniversalApiCrawler {
                         timeout: 4000,
                         customHeaders: { 'Accept': 'application/json, text/plain, */*' }
                       });
-                      if (jsonRes.ok && jsonRes.text && jsonRes.text.length > 250) {
+                      if (jsonRes.ok && jsonRes.text && jsonRes.text.length > 250 && !this.isFirewallBlocked(jsonRes)) {
                         const cmsMeta = this.extractLegalMetadata(jsonRes.text, defaultTitle, u);
                         if (cmsMeta && cmsMeta.wordCount > (meta ? meta.wordCount : 0)) {
                           meta = cmsMeta;
@@ -9659,16 +10086,26 @@ class UniversalApiCrawler {
         projectName
       });
       if (!privacyPolicy && statutoryDocs.privacyPolicy) {
+        const realPrivacyPath = bestDiscoveredPrivacyUrl
+          ? (() => { try { const uo = new URL(bestDiscoveredPrivacyUrl); return `${uo.pathname}${uo.search}`; } catch { return bestDiscoveredPrivacyUrl; } })()
+          : null;
         privacyPolicy = {
           ...statutoryDocs.privacyPolicy,
+          url: bestDiscoveredPrivacyUrl || statutoryDocs.privacyPolicy.url,
+          path: realPrivacyPath || statutoryDocs.privacyPolicy.path,
           retrievalStatus: privacyRetrievalStatus,
           firewallBlocked: privacyFirewallBlocked,
           discoveredUrl: bestDiscoveredPrivacyUrl
         };
       }
       if (!termsOfService && statutoryDocs.termsOfService) {
+        const realTermsPath = bestDiscoveredTermsUrl
+          ? (() => { try { const uo = new URL(bestDiscoveredTermsUrl); return `${uo.pathname}${uo.search}`; } catch { return bestDiscoveredTermsUrl; } })()
+          : null;
         termsOfService = {
           ...statutoryDocs.termsOfService,
+          url: bestDiscoveredTermsUrl || statutoryDocs.termsOfService.url,
+          path: realTermsPath || statutoryDocs.termsOfService.path,
           retrievalStatus: termsRetrievalStatus,
           firewallBlocked: termsFirewallBlocked,
           discoveredUrl: bestDiscoveredTermsUrl
@@ -10466,8 +10903,8 @@ We are committed to acknowledging and resolving all formal grievance submissions
 
     return {
       title: `${orgName} - Privacy Policy`,
-      url: `${cleanOrigin}/#privacy-policy`,
-      path: '/#privacy-policy',
+      url: cleanOrigin || null,
+      path: cleanOrigin ? '/' : null,
       lastUpdated: `January 1, ${year}`,
       wordCount: words.length,
       charCount: content.length,
@@ -10633,8 +11070,8 @@ For legal notices, service questions, or administrative clarifications regarding
 
     return {
       title: `${orgName} - Terms of Service & Terms of Use`,
-      url: `${cleanOrigin}/#terms-of-service`,
-      path: '/#terms-of-service',
+      url: cleanOrigin || null,
+      path: cleanOrigin ? '/' : null,
       lastUpdated: `January 1, ${year}`,
       wordCount: words.length,
       charCount: content.length,

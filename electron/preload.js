@@ -60,6 +60,14 @@ if (contextBridge && typeof contextBridge.exposeInMainWorld === 'function') {
       } catch (err) {
         console.warn('Failed to send app-quit-and-update:', err);
       }
+    },
+    openInAppBrowser: (url, title) => {
+      try {
+        return ipcRenderer.invoke('open-in-app-browser', { url, title });
+      } catch (err) {
+        console.warn('Failed to invoke open-in-app-browser:', err);
+        return Promise.resolve({ success: false, error: err?.message || 'Unavailable' });
+      }
     }
   });
 }

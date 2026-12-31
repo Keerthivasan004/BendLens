@@ -1150,6 +1150,97 @@ ipcMain.handle('start-update-download', async (_event, info) => {
   return startUpdateDownload(info);
 });
 
+// Visible, sandboxed in-app Chromium browser window for firewall/WAF-protected websites.
+// Zero anti-bot bypass: loads the real site on the user's own network and session.
+let inAppBrowserWindow = null;
+
+function openInAppBrowserWindow(rawUrl, titleHint = '') {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return { success: false, error: 'URL is required' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { success: false, error: 'Invalid URL' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { success: false, error: 'Only http and https URLs are permitted' };
+  }
+
+  const safeHref = parsed.href;
+  const fallbackTitle = titleHint
+    ? `BendLens Browser — ${titleHint}`
+    : `BendLens Browser — ${parsed.hostname}`;
+
+  if (inAppBrowserWindow && !inAppBrowserWindow.isDestroyed()) {
+    inAppBrowserWindow.show();
+    inAppBrowserWindow.focus();
+    inAppBrowserWindow.loadURL(safeHref).catch(() => {});
+    return { success: true, url: safeHref, reused: true };
+  }
+
+  inAppBrowserWindow = new BrowserWindow({
+    width: 1120,
+    height: 780,
+    minWidth: 640,
+    minHeight: 480,
+    title: fallbackTitle,
+    autoHideMenuBar: true,
+    show: true,
+    icon: path.join(__dirname, '..', 'public', 'icon.ico'),
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      partition: 'persist:bendlens-viewer'
+    }
+  });
+
+  const updateWindowTitle = (pageTitle, currentUrl) => {
+    if (!inAppBrowserWindow || inAppBrowserWindow.isDestroyed()) return;
+    const urlLabel = currentUrl ? ` — ${currentUrl}` : '';
+    const base = pageTitle && String(pageTitle).trim() ? String(pageTitle).trim().slice(0, 80) : parsed.hostname;
+    inAppBrowserWindow.setTitle(`${base}${urlLabel}`);
+  };
+
+  inAppBrowserWindow.webContents.on('page-title-updated', (event, pageTitle) => {
+    event.preventDefault();
+    updateWindowTitle(pageTitle, inAppBrowserWindow.webContents.getURL());
+  });
+
+  inAppBrowserWindow.webContents.on('did-navigate', (_event, navUrl) => {
+    updateWindowTitle(inAppBrowserWindow.webContents.getTitle(), navUrl);
+  });
+
+  inAppBrowserWindow.webContents.on('did-navigate-in-page', (_event, navUrl) => {
+    updateWindowTitle(inAppBrowserWindow.webContents.getTitle(), navUrl);
+  });
+
+  inAppBrowserWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const target = new URL(url);
+      if (target.protocol === 'http:' || target.protocol === 'https:') {
+        inAppBrowserWindow.loadURL(target.href).catch(() => {});
+      }
+    } catch {}
+    return { action: 'deny' };
+  });
+
+  inAppBrowserWindow.on('closed', () => {
+    inAppBrowserWindow = null;
+  });
+
+  inAppBrowserWindow.loadURL(safeHref).catch(() => {});
+  return { success: true, url: safeHref, reused: false };
+}
+
+ipcMain.handle('open-in-app-browser', async (_event, payload) => {
+  const url = typeof payload === 'string' ? payload : payload?.url;
+  const title = typeof payload === 'object' && payload ? payload.title : '';
+  return openInAppBrowserWindow(url, title);
+});
+
 ipcMain.on('apply-update-and-restart', (_event, args) => {
   applyUpdateAndRestart(args || {});
 });

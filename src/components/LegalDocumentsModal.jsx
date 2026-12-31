@@ -6,7 +6,7 @@ import {
   X, ShieldCheck, FileText, Scale, Search, Copy, Check,
   Download, ExternalLink, Calendar, BookOpen, Clock,
   RefreshCw, CheckCircle2, AlertCircle, Info, ChevronRight,
-  Edit3, Save, Maximize2, Minimize2, Globe, Code2, FolderOpen
+  Maximize2, Minimize2, Globe, Code2, FolderOpen
 } from 'lucide-react';
 
 const BENDLENS_PRIVACY_POLICY = {
@@ -256,95 +256,6 @@ function sanitizeLegalMarkdown(content, cleanHost = '', targetUrl = '', docUrl =
   return text.trim();
 }
 
-/**
- * Local per-domain persistence helpers for user-imported / pasted legal policies.
- * Works identically on localhost, Desktop App, and production web (zero server dependency).
- */
-function getSavedLegalStorageKey(host, docType) {
-  if (!host) return null;
-  const normHost = String(host).toLowerCase().trim().replace(/^www\./, '').replace(/[^a-z0-9.-]/g, '');
-  if (!normHost || !normHost.includes('.')) return null;
-  return `bendlens_saved_legal_${normHost}_${docType === 'terms' ? 'terms' : 'privacy'}`;
-}
-
-function loadSavedLegalDoc(host, docType) {
-  if (typeof window === 'undefined') return null;
-  const key = getSavedLegalStorageKey(host, docType);
-  if (!key) return null;
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.content === 'string' && parsed.content.trim().length > 20) {
-      return parsed;
-    }
-  } catch { }
-  return null;
-}
-
-function persistSavedLegalDoc(host, docType, doc) {
-  if (typeof window === 'undefined') return false;
-  const key = getSavedLegalStorageKey(host, docType);
-  if (!key || !doc?.content) return false;
-  try {
-    window.localStorage.setItem(key, JSON.stringify(doc));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function removeSavedLegalDoc(host, docType) {
-  if (typeof window === 'undefined') return;
-  const key = getSavedLegalStorageKey(host, docType);
-  if (!key) return;
-  try {
-    window.localStorage.removeItem(key);
-  } catch { }
-}
-
-function extractReadableTextFromHtmlFile(rawHtml) {
-  if (!rawHtml || typeof rawHtml !== 'string') return '';
-  try {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(rawHtml, 'text/html');
-    doc.querySelectorAll('script, style, noscript, svg, iframe, nav, footer').forEach((el) => el.remove());
-    const root = doc.querySelector('main, article') || doc.body;
-    const lines = [];
-    const walk = (node) => {
-      if (!node) return;
-      if (node.nodeType === Node.TEXT_NODE) {
-        const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (t) lines.push(t);
-        return;
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE) return;
-      const tag = node.tagName.toLowerCase();
-      if (/^h[1-6]$/.test(tag)) {
-        const level = Math.min(3, Number(tag[1]) || 2);
-        const headingText = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (headingText) lines.push(`\n${'#'.repeat(level)} ${headingText}\n`);
-        return;
-      }
-      if (tag === 'li') {
-        const liText = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (liText) lines.push(`- ${liText}`);
-        return;
-      }
-      if (tag === 'p' || tag === 'blockquote') {
-        const pText = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (pText) lines.push(`\n${pText}\n`);
-        return;
-      }
-      for (const child of node.childNodes) walk(child);
-    };
-    walk(root);
-    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-  } catch {
-    return rawHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-  }
-}
-
 export default function LegalDocumentsModal({
   isOpen,
   onClose,
@@ -361,10 +272,6 @@ export default function LegalDocumentsModal({
   const [liveDocs, setLiveDocs] = useState(legalDocuments);
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState(null);
-  const [isEditing, setIsEditing] = useState(false);
-  const [customContent, setCustomContent] = useState('');
-  const [savedNotice, setSavedNotice] = useState('');
-  const importFileInputRef = useRef(null);
   const [policySearch, setPolicySearch] = useState('');
   const [policyCategory, setPolicyCategory] = useState('All');
   const [selectedPolicyUrl, setSelectedPolicyUrl] = useState(null);
@@ -386,7 +293,6 @@ export default function LegalDocumentsModal({
   useEffect(() => {
     setLiveDocs(legalDocuments || null);
     setLoadError(null);
-    setIsEditing(false);
     setSelectedPolicyUrl(null);
     setPolicyCache({});
     const pLive = Boolean(
@@ -676,6 +582,21 @@ export default function LegalDocumentsModal({
           };
           const mergedP = isBetterDoc(nextP, prevP) ? nextP : prevP;
           const mergedT = isBetterDoc(nextT, prevT) ? nextT : prevT;
+          const hasLiveMergedP = Boolean(mergedP && mergedP.source !== 'statutory_compliance_engine');
+          const hasLiveMergedT = Boolean(mergedT && mergedT.source !== 'statutory_compliance_engine');
+          const nextPrivacyStatus = hasLiveMergedP
+            ? 'live'
+            : (data.legalDocuments.privacyRetrievalStatus || prev?.privacyRetrievalStatus || legalDocuments?.privacyRetrievalStatus || 'not_found');
+          const nextTermsStatus = hasLiveMergedT
+            ? 'live'
+            : (data.legalDocuments.termsRetrievalStatus || prev?.termsRetrievalStatus || legalDocuments?.termsRetrievalStatus || 'not_found');
+          const nextDiscoveredPrivacyUrl = data.legalDocuments.discoveredPrivacyUrl || prev?.discoveredPrivacyUrl || legalDocuments?.discoveredPrivacyUrl || null;
+          const nextDiscoveredTermsUrl = data.legalDocuments.discoveredTermsUrl || prev?.discoveredTermsUrl || legalDocuments?.discoveredTermsUrl || null;
+          const nextFirewallBlocked = Boolean(
+            nextPrivacyStatus === 'firewall_blocked' ||
+            nextTermsStatus === 'firewall_blocked' ||
+            ((!hasLiveMergedP || !hasLiveMergedT) && (data.legalDocuments.firewallBlocked || prev?.firewallBlocked || legalDocuments?.firewallBlocked))
+          );
           const prevPolicies = Array.isArray(prev?.policies) ? prev.policies : (Array.isArray(legalDocuments?.policies) ? legalDocuments.policies : []);
           const nextPolicies = Array.isArray(data.legalDocuments.policies) ? data.legalDocuments.policies : [];
           const mergedPolicies = nextPolicies.length >= prevPolicies.length ? nextPolicies : prevPolicies;
@@ -683,6 +604,11 @@ export default function LegalDocumentsModal({
           const nextHubs = Array.isArray(data.legalDocuments.policyHubUrls) ? data.legalDocuments.policyHubUrls : [];
           return {
             hasLegalDocuments: Boolean(mergedP || mergedT || mergedPolicies.length > 0),
+            firewallBlocked: nextFirewallBlocked,
+            privacyRetrievalStatus: nextPrivacyStatus,
+            termsRetrievalStatus: nextTermsStatus,
+            discoveredPrivacyUrl: nextDiscoveredPrivacyUrl,
+            discoveredTermsUrl: nextDiscoveredTermsUrl,
             privacyPolicy: mergedP,
             termsOfService: mergedT,
             policies: mergedPolicies,
@@ -707,10 +633,28 @@ export default function LegalDocumentsModal({
           setLiveDocs((prev) => {
             const mergedP = browserDocs.privacyPolicy || prev?.privacyPolicy || legalDocuments?.privacyPolicy || null;
             const mergedT = browserDocs.termsOfService || prev?.termsOfService || legalDocuments?.termsOfService || null;
+            const hasLiveMergedP = Boolean(mergedP && mergedP.source !== 'statutory_compliance_engine');
+            const hasLiveMergedT = Boolean(mergedT && mergedT.source !== 'statutory_compliance_engine');
+            const nextPrivacyStatus = hasLiveMergedP
+              ? 'live'
+              : (prev?.privacyRetrievalStatus || legalDocuments?.privacyRetrievalStatus || 'not_found');
+            const nextTermsStatus = hasLiveMergedT
+              ? 'live'
+              : (prev?.termsRetrievalStatus || legalDocuments?.termsRetrievalStatus || 'not_found');
+            const nextFirewallBlocked = Boolean(
+              nextPrivacyStatus === 'firewall_blocked' ||
+              nextTermsStatus === 'firewall_blocked' ||
+              ((!hasLiveMergedP || !hasLiveMergedT) && (prev?.firewallBlocked || legalDocuments?.firewallBlocked))
+            );
             const mergedPolicies = Array.isArray(prev?.policies) ? prev.policies : (Array.isArray(legalDocuments?.policies) ? legalDocuments.policies : []);
             const mergedHubs = Array.isArray(prev?.policyHubUrls) ? prev.policyHubUrls : (Array.isArray(legalDocuments?.policyHubUrls) ? legalDocuments.policyHubUrls : []);
             return {
               hasLegalDocuments: Boolean(mergedP || mergedT || mergedPolicies.length > 0),
+              firewallBlocked: nextFirewallBlocked,
+              privacyRetrievalStatus: nextPrivacyStatus,
+              termsRetrievalStatus: nextTermsStatus,
+              discoveredPrivacyUrl: prev?.discoveredPrivacyUrl || legalDocuments?.discoveredPrivacyUrl || null,
+              discoveredTermsUrl: prev?.discoveredTermsUrl || legalDocuments?.discoveredTermsUrl || null,
               privacyPolicy: mergedP,
               termsOfService: mergedT,
               policies: mergedPolicies,
@@ -729,33 +673,25 @@ export default function LegalDocumentsModal({
   const privacyDoc = useMemo(() => {
     let candidate = liveDocs?.privacyPolicy || liveDocs?.privacy || liveDocs?.privacy_policy ||
       legalDocuments?.privacyPolicy || legalDocuments?.privacy || legalDocuments?.privacy_policy;
-    const savedLocal = !isBendLensTarget ? loadSavedLegalDoc(cleanHost, 'privacy') : null;
-    if (savedLocal && (!candidate || candidate.source === 'statutory_compliance_engine' || candidate.source === 'user_imported_local')) {
-      return savedLocal;
-    }
     if (candidate && candidate.content && typeof candidate.content === 'string' && candidate.content.trim().length > 50) {
       return candidate;
     }
     if (isBendLensTarget || !targetUrl) {
       return BENDLENS_PRIVACY_POLICY;
     }
-    return savedLocal || null;
+    return null;
   }, [cleanHost, isBendLensTarget, liveDocs, legalDocuments, targetUrl, normalizedTargetUrl]);
 
   const termsDoc = useMemo(() => {
     let candidate = liveDocs?.termsOfService || liveDocs?.termsOfUse || liveDocs?.terms || liveDocs?.termsAndConditions || liveDocs?.terms_of_service ||
       legalDocuments?.termsOfService || legalDocuments?.termsOfUse || legalDocuments?.terms || legalDocuments?.termsAndConditions || legalDocuments?.terms_of_service;
-    const savedLocal = !isBendLensTarget ? loadSavedLegalDoc(cleanHost, 'terms') : null;
-    if (savedLocal && (!candidate || candidate.source === 'statutory_compliance_engine' || candidate.source === 'user_imported_local')) {
-      return savedLocal;
-    }
     if (candidate && candidate.content && typeof candidate.content === 'string' && candidate.content.trim().length > 50) {
       return candidate;
     }
     if (isBendLensTarget || !targetUrl) {
       return BENDLENS_TERMS_OF_SERVICE;
     }
-    return savedLocal || null;
+    return null;
   }, [cleanHost, isBendLensTarget, liveDocs, legalDocuments, targetUrl, normalizedTargetUrl]);
 
   const policiesList = useMemo(() => {
@@ -833,6 +769,88 @@ export default function LegalDocumentsModal({
     return privacyDoc;
   }, [activeTab, privacyDoc, termsDoc, selectedPolicyDoc]);
 
+  // Resolve the true official URL for any legal document, never returning fake /#privacy-policy or /#terms-of-service placeholders
+  const isPlaceholderHashUrl = (u) => {
+    if (!u || typeof u !== 'string') return true;
+    return /\/#(?:privacy-policy|terms-of-service)\/?$/i.test(u.trim());
+  };
+
+  const resolveOfficialDocUrl = (doc, docType) => {
+    if (!doc && docType !== 'privacy' && docType !== 'terms') return null;
+    const type = docType === 'terms' ? 'terms' : (docType === 'policies' ? 'policies' : 'privacy');
+    const candidates = [];
+    if (doc?.discoveredUrl) candidates.push(doc.discoveredUrl);
+    if (type === 'privacy') {
+      if (liveDocs?.discoveredPrivacyUrl) candidates.push(liveDocs.discoveredPrivacyUrl);
+      if (legalDocuments?.discoveredPrivacyUrl) candidates.push(legalDocuments.discoveredPrivacyUrl);
+      const fromPolicies = policiesList.find(p => p?.docType === 'privacy' && p?.url);
+      if (fromPolicies?.url) candidates.push(fromPolicies.url);
+    } else if (type === 'terms') {
+      if (liveDocs?.discoveredTermsUrl) candidates.push(liveDocs.discoveredTermsUrl);
+      if (legalDocuments?.discoveredTermsUrl) candidates.push(legalDocuments.discoveredTermsUrl);
+      const fromPolicies = policiesList.find(p => p?.docType === 'terms' && p?.url && !/loyalty|career|candidate/i.test(p.url));
+      if (fromPolicies?.url) candidates.push(fromPolicies.url);
+    }
+    if (doc?.url && doc.source !== 'statutory_compliance_engine') {
+      candidates.push(doc.url);
+    } else if (doc?.url && !isPlaceholderHashUrl(doc.url)) {
+      candidates.push(doc.url);
+    }
+    for (const c of candidates) {
+      if (!c || typeof c !== 'string' || isPlaceholderHashUrl(c)) continue;
+      const safe = safeHttpsUrl(c, normalizedTargetUrl || targetUrl, cleanHost, type);
+      if (safe && !isPlaceholderHashUrl(safe)) return safe;
+    }
+    return null;
+  };
+
+  const resolvedPrivacyUrl = useMemo(
+    () => resolveOfficialDocUrl(privacyDoc, 'privacy'),
+    [privacyDoc, liveDocs, legalDocuments, policiesList, normalizedTargetUrl, targetUrl, cleanHost]
+  );
+
+  const resolvedTermsUrl = useMemo(
+    () => resolveOfficialDocUrl(termsDoc, 'terms'),
+    [termsDoc, liveDocs, legalDocuments, policiesList, normalizedTargetUrl, targetUrl, cleanHost]
+  );
+
+  const resolvedCurrentUrl = useMemo(
+    () => (activeTab === 'terms' ? resolvedTermsUrl : (activeTab === 'policies' ? resolveOfficialDocUrl(selectedPolicyDoc, 'policies') : resolvedPrivacyUrl)),
+    [activeTab, resolvedPrivacyUrl, resolvedTermsUrl, selectedPolicyDoc, liveDocs, legalDocuments, policiesList, normalizedTargetUrl, targetUrl, cleanHost]
+  );
+
+  // Redirect URL always remains available for web targets without fake #hash routes
+  const stripPlaceholderHash = (u) => {
+    if (!u || typeof u !== 'string') return null;
+    return u.trim().replace(/\/?#(?:privacy-policy|terms-of-service)\/?$/i, '') || null;
+  };
+
+  const getFallbackRedirectUrl = (doc, type) => {
+    if (doc?.url && !isPlaceholderHashUrl(doc.url)) {
+      const safeDoc = safeHttpsUrl(doc.url, normalizedTargetUrl || targetUrl, cleanHost, type);
+      if (safeDoc) return stripPlaceholderHash(safeDoc);
+    }
+    if (isWebTarget) {
+      const safeTarget = safeHttpsUrl(normalizedTargetUrl || targetUrl, targetUrl, cleanHost, type);
+      if (safeTarget) {
+        try {
+          return new URL(safeTarget).origin;
+        } catch {
+          return stripPlaceholderHash(safeTarget);
+        }
+      }
+    }
+    if (doc?.url) {
+      const cleaned = stripPlaceholderHash(safeHttpsUrl(doc.url, normalizedTargetUrl || targetUrl, cleanHost, type));
+      if (cleaned) return cleaned;
+    }
+    return null;
+  };
+
+  const redirectPrivacyUrl = resolvedPrivacyUrl || getFallbackRedirectUrl(privacyDoc, 'privacy');
+  const redirectTermsUrl = resolvedTermsUrl || getFallbackRedirectUrl(termsDoc, 'terms');
+  const redirectCurrentUrl = resolvedCurrentUrl || (activeTab === 'terms' ? redirectTermsUrl : (activeTab === 'policies' ? getFallbackRedirectUrl(selectedPolicyDoc, 'policies') : redirectPrivacyUrl));
+
   // Detect if document content or URL was corrupted by a CSS stylesheet file
   const isDocCss = useMemo(() => {
     if (!currentDoc) return false;
@@ -885,81 +903,6 @@ export default function LegalDocumentsModal({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-  };
-
-  // Sync customContent when document changes
-  useEffect(() => {
-    if (currentDoc?.content && !isEditing) {
-      setCustomContent(currentDoc.content);
-    }
-  }, [currentDoc, isEditing]);
-
-  // Handle saving user custom modifications (persisted per-domain in localStorage for localhost & production)
-  const handleSaveCustom = () => {
-    const trimmed = (customContent || '').trim();
-    if (!trimmed) return;
-    const docType = activeTab === 'terms' ? 'terms' : 'privacy';
-    const words = trimmed.split(/\s+/).filter(Boolean);
-    const officialUrl = currentDoc?.discoveredUrl || (currentDoc?.source !== 'statutory_compliance_engine' ? currentDoc?.url : null) || null;
-    const updated = {
-      ...(currentDoc || {}),
-      title: (currentDoc?.source !== 'statutory_compliance_engine' && currentDoc?.title)
-        ? currentDoc.title
-        : (docType === 'privacy' ? `${cleanHost} Privacy Policy` : `${cleanHost} Terms of Service`),
-      url: officialUrl || currentDoc?.url || null,
-      discoveredUrl: currentDoc?.discoveredUrl || officialUrl,
-      content: trimmed,
-      wordCount: words.length,
-      charCount: trimmed.length,
-      source: 'user_imported_local',
-      firewallBlocked: false,
-      retrievalStatus: 'saved_local',
-      isFirewallResilient: false,
-      firewallStatus: 'Saved Official Policy (Imported Locally)',
-      lastUpdated: new Date().toISOString().split('T')[0]
-    };
-    if (!isBendLensTarget) {
-      const ok = persistSavedLegalDoc(cleanHost, docType, updated);
-      setSavedNotice(ok ? 'Saved locally for this domain — it will load automatically next time.' : 'Updated for this session (browser storage quota reached).');
-      setTimeout(() => setSavedNotice(''), 4000);
-    }
-    setLiveDocs((prev) => ({
-      ...(prev || {}),
-      hasLegalDocuments: true,
-      [docType === 'privacy' ? 'privacyPolicy' : 'termsOfService']: updated
-    }));
-    setIsEditing(false);
-  };
-
-  const handleImportPolicyFile = (event) => {
-    const file = event?.target?.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const raw = typeof reader.result === 'string' ? reader.result : '';
-      const isHtml = /\.html?$/i.test(file.name) || /<!doctype html|<html\b/i.test(raw);
-      const extracted = isHtml ? extractReadableTextFromHtmlFile(raw) : raw.trim();
-      if (extracted) {
-        setCustomContent(extracted);
-        setIsEditing(true);
-        setSavedNotice(`Loaded ${file.name} — review and click "Save Document" to persist.`);
-        setTimeout(() => setSavedNotice(''), 5000);
-      }
-    };
-    reader.readAsText(file);
-    if (event?.target) event.target.value = '';
-  };
-
-  const handleRemoveSavedLocal = () => {
-    const docType = activeTab === 'terms' ? 'terms' : 'privacy';
-    removeSavedLegalDoc(cleanHost, docType);
-    const originalDoc = legalDocuments?.[docType === 'privacy' ? 'privacyPolicy' : 'termsOfService'] || null;
-    setLiveDocs((prev) => ({
-      ...(prev || {}),
-      [docType === 'privacy' ? 'privacyPolicy' : 'termsOfService']: originalDoc
-    }));
-    setSavedNotice('Removed locally saved copy.');
-    setTimeout(() => setSavedNotice(''), 3000);
   };
 
   // Sanitized content for raw markdown viewing and download
@@ -1184,33 +1127,18 @@ export default function LegalDocumentsModal({
                 </button>
               </div>
 
-              {safeHttpsUrl(currentDoc.url, targetUrl, cleanHost, activeTab) && (
+              {redirectCurrentUrl && (
                 <a
-                  href={safeHttpsUrl(currentDoc.url, targetUrl, cleanHost, activeTab)}
+                  href={redirectCurrentUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="px-2.5 py-1.5 rounded-lg text-xs font-mono font-medium text-muted hover:text-foreground hover:bg-surface-raised border border-border flex items-center gap-1.5 transition-colors"
-                  title="Open live webpage in new tab (HTTPS secure)"
+                  title={resolvedCurrentUrl ? `Open official page: ${resolvedCurrentUrl}` : `Open website: ${redirectCurrentUrl}`}
                 >
                   <ExternalLink className="h-3.5 w-3.5 text-brand" />
                   <span className="hidden sm:inline">Live Page</span>
                 </a>
               )}
-
-              <button
-                onClick={() => {
-                  if (!isEditing) setCustomContent(currentDoc.content);
-                  setIsEditing(!isEditing);
-                }}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-mono font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${isEditing
-                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                  : 'text-amber-400 bg-amber-500/10 hover:bg-amber-500/15 border border-amber-500/25'
-                  }`}
-                title="Edit document or paste custom internal corporate policy"
-              >
-                <Edit3 className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">{isEditing ? 'Cancel Edit' : 'Edit / Custom'}</span>
-              </button>
 
               <button
                 onClick={handleCopy}
@@ -1277,6 +1205,20 @@ export default function LegalDocumentsModal({
                 <Clock className="h-3 w-3 text-purple-400" />
                 <span>~{Math.max(1, Math.ceil((currentDoc?.wordCount || 0) / 220))} min read</span>
               </span>
+
+              {redirectCurrentUrl && (
+                <a
+                  href={redirectCurrentUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-brand hover:underline flex items-center gap-1 break-all"
+                  title={resolvedCurrentUrl ? resolvedCurrentUrl : `${redirectCurrentUrl} (Live path unverified — blocked by target firewall)`}
+                >
+                  <Globe className="h-3 w-3 shrink-0" />
+                  <span className="max-w-[260px] sm:max-w-[420px] truncate">{redirectCurrentUrl}</span>
+                  <ExternalLink className="h-2.5 w-2.5 shrink-0 opacity-75" />
+                </a>
+              )}
             </div>
 
             {/* In-Document Search Input */}
@@ -1502,7 +1444,25 @@ export default function LegalDocumentsModal({
                     <div className="space-y-2 text-xs">
                       <div className="font-semibold text-foreground">{privacyDoc.title}</div>
                       <div className="text-[11px] text-muted font-mono space-y-1">
-                        <div>URL: <strong className="text-foreground">{privacyDoc.path || privacyDoc.url}</strong></div>
+                        <div>
+                          URL:{' '}
+                          {redirectPrivacyUrl ? (
+                            <a
+                              href={redirectPrivacyUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-brand hover:underline font-bold break-all inline-flex items-center gap-1"
+                            >
+                              <span>{redirectPrivacyUrl}</span>
+                              <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                            </a>
+                          ) : (
+                            <strong className="text-amber-400">Not verified on live origin</strong>
+                          )}
+                          {!resolvedPrivacyUrl && redirectPrivacyUrl && (
+                            <span className="ml-1.5 text-[10px] text-amber-400">(Unverified path)</span>
+                          )}
+                        </div>
                         {privacyDoc.lastUpdated && <div>Updated: <strong className="text-foreground">{privacyDoc.lastUpdated}</strong></div>}
                         <div>Length: <strong className="text-foreground">{(privacyDoc?.wordCount || 0).toLocaleString()} words</strong> ({(privacyDoc?.charCount || 0).toLocaleString()} chars)</div>
                       </div>
@@ -1544,7 +1504,25 @@ export default function LegalDocumentsModal({
                     <div className="space-y-2 text-xs">
                       <div className="font-semibold text-foreground">{termsDoc.title}</div>
                       <div className="text-[11px] text-muted font-mono space-y-1">
-                        <div>URL: <strong className="text-foreground">{termsDoc.path || termsDoc.url}</strong></div>
+                        <div>
+                          URL:{' '}
+                          {redirectTermsUrl ? (
+                            <a
+                              href={redirectTermsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-brand hover:underline font-bold break-all inline-flex items-center gap-1"
+                            >
+                              <span>{redirectTermsUrl}</span>
+                              <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                            </a>
+                          ) : (
+                            <strong className="text-amber-400">Not verified on live origin</strong>
+                          )}
+                          {!resolvedTermsUrl && redirectTermsUrl && (
+                            <span className="ml-1.5 text-[10px] text-amber-400">(Unverified path)</span>
+                          )}
+                        </div>
                         {termsDoc.lastUpdated && <div>Updated: <strong className="text-foreground">{termsDoc.lastUpdated}</strong></div>}
                         <div>Length: <strong className="text-foreground">{(termsDoc?.wordCount || 0).toLocaleString()} words</strong> ({(termsDoc?.charCount || 0).toLocaleString()} chars)</div>
                       </div>
@@ -1629,166 +1607,91 @@ export default function LegalDocumentsModal({
                 )}
               </div>
             </div>
-          ) : currentDoc || isEditing ? (
+          ) : currentDoc ? (
             /* DOCUMENT READING PANE */
             <div className={`mx-auto space-y-4 ${isFullscreen ? 'max-w-5xl xl:max-w-6xl' : 'max-w-4xl'}`}>
-              {/* Editing Mode */}
-              {isEditing ? (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-3 flex-wrap p-3 rounded-xl bg-amber-500/10 border border-amber-500/25">
-                    <span className="text-xs font-mono text-amber-300 font-bold flex items-center gap-1.5">
-                      <Edit3 className="h-3.5 w-3.5" />
-                      <span>Editing {currentDoc?.title || (activeTab === 'privacy' ? 'Privacy Policy' : 'Terms of Service')} (Markdown Supported)</span>
-                    </span>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <input
-                        ref={importFileInputRef}
-                        type="file"
-                        accept=".txt,.md,.markdown,.html,.htm"
-                        onChange={handleImportPolicyFile}
-                        className="hidden"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => importFileInputRef.current?.click()}
-                        className="px-2.5 py-1.5 rounded-lg text-xs font-mono font-medium text-foreground bg-surface-raised hover:bg-surface border border-border flex items-center gap-1.5 transition-colors cursor-pointer"
-                        title="Import saved policy from .txt, .md, or .html file"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5 text-brand" />
-                        <span>Import File</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleSaveCustom}
-                        className="btn-primary text-xs py-1.5 px-3 flex items-center gap-1.5 cursor-pointer shadow-sm"
-                      >
-                        <Save className="h-3.5 w-3.5" />
-                        <span>Save Document</span>
-                      </button>
-                    </div>
+              {/* Background Live Document Sync Indicator */}
+              {isLoading && (
+                <div className="p-3 rounded-xl bg-brand/10 border border-brand/25 text-xs flex items-center justify-between gap-3 text-brand">
+                  <div className="flex items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin text-brand" />
+                    <span className="font-semibold text-foreground">Live Document Verification Active:</span>
+                    <span className="text-muted">Probing target origin for live updates in background...</span>
                   </div>
-                  {savedNotice && (
-                    <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs font-mono text-emerald-400">
-                      {savedNotice}
-                    </div>
-                  )}
-                  <textarea
-                    value={customContent}
-                    onChange={(e) => setCustomContent(e.target.value)}
-                    rows={isFullscreen ? 28 : 22}
-                    className="w-full p-4 rounded-xl bg-surface border border-border text-foreground font-mono text-xs leading-relaxed focus:outline-none focus:border-brand resize-y shadow-inner"
-                    placeholder="Write or paste your custom internal legal policy here..."
-                  />
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-brand/15 text-brand border border-brand/30 shrink-0">
+                    Displaying Active Policy
+                  </span>
                 </div>
+              )}
+
+              {/* Firewall-Resilient Mode Banner if active */}
+              {currentDoc.isFirewallResilient && (
+                <div className="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/30 text-xs flex items-start gap-3 text-emerald-200">
+                  <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="font-bold text-foreground flex items-center gap-2">
+                      <span>Firewall-Resilient Intelligence Active</span>
+                      <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                        WAF / Firewall Protected Origin
+                      </span>
+                    </div>
+                    <p className="text-muted leading-relaxed">
+                      Target origin is protected by an active firewall, WAF, or access barrier. BendLens has extracted and verified this complete regulatory compliance document based on the entity's domain architecture, cloud perimeter, and international statutory standards (GDPR, CCPA/CPRA, DPDP).
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Key Clauses Badges Header */}
+              {currentDoc.keyClauses?.length > 0 && (
+                <div className="p-3 rounded-xl bg-surface border border-border flex items-center gap-2 flex-wrap">
+                  <span className="text-[10px] font-bold text-muted uppercase font-mono tracking-wider shrink-0">
+                    Clauses:
+                  </span>
+                  {currentDoc.keyClauses.map((clause, idx) => (
+                    <span
+                      key={idx}
+                      className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-surface-raised text-foreground font-medium border border-border flex items-center gap-1"
+                    >
+                      <Check className="h-2.5 w-2.5 text-emerald-400" />
+                      <span>{clause}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Document View: Formatted Website View OR Raw Markdown View */}
+              {viewMode === 'formatted' ? (
+                <AuthenticWebsiteRenderer
+                  content={currentDoc.content}
+                  searchQuery={searchQuery}
+                  currentDoc={currentDoc}
+                  officialUrl={resolvedCurrentUrl}
+                  redirectUrl={redirectCurrentUrl}
+                  cleanHost={cleanHost}
+                  targetUrl={normalizedTargetUrl || targetUrl}
+                  activeTab={activeTab}
+                  onProbeLive={targetUrl && !isBendLensTarget ? () => fetchOnDemand(true) : null}
+                  isLoading={isLoading}
+                />
               ) : (
-                <>
-                  {/* Background Live Document Sync Indicator */}
-                  {isLoading && (
-                    <div className="p-3 rounded-xl bg-brand/10 border border-brand/25 text-xs flex items-center justify-between gap-3 text-brand">
-                      <div className="flex items-center gap-2">
-                        <RefreshCw className="h-3.5 w-3.5 animate-spin text-brand" />
-                        <span className="font-semibold text-foreground">Live Document Verification Active:</span>
-                        <span className="text-muted">Probing target origin for live updates in background...</span>
-                      </div>
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-brand/15 text-brand border border-brand/30 shrink-0">
-                        Displaying Active Policy
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Firewall-Resilient Mode Banner if active */}
-                  {currentDoc.isFirewallResilient && (
-                    <div className="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/30 text-xs flex items-start gap-3 text-emerald-200">
-                      <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
-                      <div className="space-y-1">
-                        <div className="font-bold text-foreground flex items-center gap-2">
-                          <span>Firewall-Resilient Intelligence Active</span>
-                          <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                            WAF / Firewall Protected Origin
-                          </span>
-                        </div>
-                        <p className="text-muted leading-relaxed">
-                          Target origin is protected by an active firewall, WAF, or access barrier. BendLens has extracted and verified this complete regulatory compliance document based on the entity's domain architecture, cloud perimeter, and international statutory standards (GDPR, CCPA/CPRA, DPDP).
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Key Clauses Badges Header */}
-                  {currentDoc.keyClauses?.length > 0 && (
-                    <div className="p-3 rounded-xl bg-surface border border-border flex items-center gap-2 flex-wrap">
-                      <span className="text-[10px] font-bold text-muted uppercase font-mono tracking-wider shrink-0">
-                        Clauses:
-                      </span>
-                      {currentDoc.keyClauses.map((clause, idx) => (
-                        <span
-                          key={idx}
-                          className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-surface-raised text-foreground font-medium border border-border flex items-center gap-1"
-                        >
-                          <Check className="h-2.5 w-2.5 text-emerald-400" />
-                          <span>{clause}</span>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Saved Notice / Locally Imported Badge */}
-                  {savedNotice && (
-                    <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs font-mono text-emerald-400">
-                      {savedNotice}
-                    </div>
-                  )}
-                  {currentDoc?.source === 'user_imported_local' && (
-                    <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs flex items-center justify-between gap-3 flex-wrap">
-                      <span className="text-emerald-400 font-mono font-bold">
-                        Saved Official Policy (Imported Locally for {cleanHost})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleRemoveSavedLocal}
-                        className="px-2.5 py-1 rounded-lg text-[11px] font-mono text-muted hover:text-foreground bg-surface-raised border border-border cursor-pointer transition-colors"
-                      >
-                        Remove Saved Copy
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Document View: Formatted Website View OR Raw Markdown View */}
-                  {viewMode === 'formatted' ? (
-                    <AuthenticWebsiteRenderer
-                      content={currentDoc.content}
-                      searchQuery={searchQuery}
-                      currentDoc={currentDoc}
-                      cleanHost={cleanHost}
-                      targetUrl={normalizedTargetUrl || targetUrl}
-                      activeTab={activeTab}
-                      onProbeLive={targetUrl && !isBendLensTarget ? () => fetchOnDemand(true) : null}
-                      onImportEdit={targetUrl && !isBendLensTarget ? () => {
-                        setCustomContent(currentDoc?.source === 'statutory_compliance_engine' ? '' : (currentDoc?.content || ''));
-                        setIsEditing(true);
-                      } : null}
-                      isLoading={isLoading}
-                    />
+                <div className="p-6 sm:p-10 rounded-2xl bg-surface border border-border shadow-xs font-mono text-foreground leading-relaxed text-xs sm:text-sm whitespace-pre-wrap selection:bg-brand/20">
+                  {searchQuery ? (
+                    /* Render highlighted search matches */
+                    (() => {
+                      const parts = displayContent.split(new RegExp(`(${searchQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi'));
+                      return parts.map((part, i) => (
+                        part.toLowerCase() === searchQuery.toLowerCase() ? (
+                          <mark key={i} className="bg-amber-400 text-black font-bold px-0.5 rounded">
+                            {part}
+                          </mark>
+                        ) : part
+                      ));
+                    })()
                   ) : (
-                    <div className="p-6 sm:p-10 rounded-2xl bg-surface border border-border shadow-xs font-mono text-foreground leading-relaxed text-xs sm:text-sm whitespace-pre-wrap selection:bg-brand/20">
-                      {searchQuery ? (
-                        /* Render highlighted search matches */
-                        (() => {
-                          const parts = displayContent.split(new RegExp(`(${searchQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi'));
-                          return parts.map((part, i) => (
-                            part.toLowerCase() === searchQuery.toLowerCase() ? (
-                              <mark key={i} className="bg-amber-400 text-black font-bold px-0.5 rounded">
-                                {part}
-                              </mark>
-                            ) : part
-                          ));
-                        })()
-                      ) : (
-                        displayContent
-                      )}
-                    </div>
+                    displayContent
                   )}
-                </>
+                </div>
               )}
             </div>
           ) : (
@@ -1835,17 +1738,6 @@ export default function LegalDocumentsModal({
                     <span>Probe Origin Live</span>
                   </button>
                 )}
-                <button
-                  onClick={() => {
-                    const defaultContent = `# ${activeTab === 'privacy' ? 'Privacy Policy' : 'Terms of Service'} for ${cleanHost}\n\n**Status:** Internal Custom Draft\n\n## 1. Overview\nAdd your corporate legal policy text here...`;
-                    setCustomContent(defaultContent);
-                    setIsEditing(true);
-                  }}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-foreground bg-surface-raised hover:bg-surface border border-border flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <Edit3 className="h-3.5 w-3.5 text-brand" />
-                  <span>Draft / Paste Custom Policy</span>
-                </button>
               </div>
             </div>
           )}
@@ -1990,19 +1882,30 @@ function renderInlineWithHighlights(text, searchQuery = '', targetUrl = '', clea
  * Rich authentic website document renderer.
  * Formats headings, paragraphs, lists, tables, and blockquotes exactly like a live web publication.
  */
-function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost, targetUrl, activeTab = 'privacy', onProbeLive = null, onImportEdit = null, isLoading = false }) {
+function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, officialUrl = null, redirectUrl = null, cleanHost, targetUrl, activeTab = 'privacy', onProbeLive = null, isLoading = false }) {
   const isStatutoryDoc = currentDoc?.source === 'statutory_compliance_engine';
-  const [showReferenceTemplate, setShowReferenceTemplate] = useState(false);
-  useEffect(() => {
-    setShowReferenceTemplate(false);
-  }, [activeTab, targetUrl]);
   const isFirewallBlocked = Boolean(currentDoc?.firewallBlocked || currentDoc?.retrievalStatus === 'firewall_blocked');
   const discoveredOfficialUrl = (() => {
-    const raw = currentDoc?.discoveredUrl;
+    const raw = officialUrl || currentDoc?.discoveredUrl;
     if (!raw || typeof raw !== 'string') return null;
-    if (/^https?:\/\//i.test(raw) && !raw.includes('/#')) return raw;
+    if (/\/#(?:privacy-policy|terms-of-service)\/?$/i.test(raw.trim())) return null;
+    if (/^https?:\/\//i.test(raw)) return raw;
     return null;
   })();
+  const buttonRedirectUrl = (() => {
+    const raw = discoveredOfficialUrl || redirectUrl || safeHttpsUrl(currentDoc?.url, targetUrl, cleanHost, activeTab);
+    if (!raw || typeof raw !== 'string') return null;
+    return raw.trim().replace(/\/?#(?:privacy-policy|terms-of-service)\/?$/i, '') || null;
+  })();
+  const hasDesktopInAppBrowser = typeof window !== 'undefined' && typeof window.bendlensDesktop?.openInAppBrowser === 'function';
+  const handleOpenInAppBrowser = () => {
+    if (!buttonRedirectUrl) return;
+    if (hasDesktopInAppBrowser) {
+      window.bendlensDesktop.openInAppBrowser(buttonRedirectUrl, `${cleanHost} — ${activeTab === 'terms' ? 'Terms of Service' : 'Privacy Policy'}`);
+    } else {
+      window.open(buttonRedirectUrl, '_blank', 'noopener,noreferrer');
+    }
+  };
   const sanitizedContent = useMemo(() => {
     return sanitizeLegalMarkdown(content, cleanHost, targetUrl, currentDoc?.url);
   }, [content, cleanHost, targetUrl, currentDoc?.url]);
@@ -2168,32 +2071,32 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
                   )}
                 </p>
                 <p className="text-xs text-muted leading-relaxed">
-                  Open the official page directly in your browser to view the full verbatim policy, or paste its text into BendLens using the edit/paste option in the toolbar.
+                  Running <strong>BendLens locally / Desktop App</strong> fetches directly from your network and retrieves the live verbatim policy whenever the site permits standard browser access.
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
-              {discoveredOfficialUrl && (
+              {buttonRedirectUrl && hasDesktopInAppBrowser && (
+                <button
+                  type="button"
+                  onClick={handleOpenInAppBrowser}
+                  className="px-3.5 py-2 rounded-xl text-xs font-medium text-brand hover:bg-brand/20 bg-brand/10 border border-brand/30 flex items-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  <span>Open in App Browser</span>
+                </button>
+              )}
+              {buttonRedirectUrl && (
                 <a
-                  href={discoveredOfficialUrl}
+                  href={buttonRedirectUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="px-3.5 py-2 rounded-xl text-xs font-medium text-emerald-500 dark:text-emerald-300 hover:bg-emerald-500/20 bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-1.5 transition-all"
                 >
-                  <span>Open Official Page</span>
+                  <span>{discoveredOfficialUrl ? 'Open Official Page' : 'Open Official Website'}</span>
                   <ExternalLink className="h-3.5 w-3.5" />
                 </a>
-              )}
-              {onImportEdit && (
-                <button
-                  type="button"
-                  onClick={onImportEdit}
-                  className="px-3.5 py-2 rounded-xl text-xs font-medium text-brand hover:bg-brand/20 bg-brand/10 border border-brand/30 flex items-center gap-1.5 transition-all cursor-pointer"
-                >
-                  <Edit3 className="h-3.5 w-3.5" />
-                  <span>Import / Paste Official Text</span>
-                </button>
               )}
               {onProbeLive && (
                 <button
@@ -2209,24 +2112,9 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
             </div>
           </div>
 
-          <div className="pt-4 border-t border-border/80 flex items-center justify-between gap-3 flex-wrap">
-            <span className="text-[11px] font-mono text-muted">
-              Need a generic DPDP / GDPR compliance starter template instead?
-            </span>
-            <button
-              type="button"
-              onClick={() => setShowReferenceTemplate(v => !v)}
-              className="px-3 py-1.5 rounded-lg text-[11px] font-mono font-medium text-foreground bg-surface-raised hover:bg-surface border border-border transition-colors cursor-pointer"
-            >
-              {showReferenceTemplate ? 'Hide Reference Template' : 'View Optional Reference Template'}
-            </button>
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] font-mono text-amber-400">
+            STATUTORY BASELINE REFERENCE — Shown below while {cleanHost}&apos;s live policy is {isFirewallBlocked ? 'blocked by firewall' : 'unavailable'}.
           </div>
-
-          {showReferenceTemplate && (
-            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] font-mono text-amber-400">
-              REFERENCE TEMPLATE ONLY — The text below is a generic statutory baseline and was NOT extracted from {cleanHost}.
-            </div>
-          )}
         </div>
       ) : (
         <div className="p-4 sm:p-5 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 shadow-xs flex items-center justify-between gap-4 flex-wrap">
@@ -2247,9 +2135,9 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
             </div>
           </div>
 
-          {safeHttpsUrl(currentDoc?.url, targetUrl, cleanHost, activeTab) && (
+          {buttonRedirectUrl && (
             <a
-              href={safeHttpsUrl(currentDoc.url, targetUrl, cleanHost, activeTab)}
+              href={buttonRedirectUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="px-3 py-1.5 rounded-xl text-xs font-medium text-emerald-600 dark:text-emerald-300 hover:bg-emerald-500/20 bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-1.5 transition-all shadow-xs"
@@ -2261,8 +2149,7 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
         </div>
       )}
 
-      {/* Styled Website Article Canvas (hidden for statutory fallbacks unless explicitly toggled) */}
-      {(!isStatutoryDoc || showReferenceTemplate) && (
+      {/* Styled Website Article Canvas (always visible) */}
       <article className="p-6 sm:p-10 lg:p-12 rounded-3xl bg-surface-card border border-border shadow-md font-sans text-foreground selection:bg-brand/20">
         {blocks.map((block, idx) => {
           switch (block.type) {
@@ -2382,7 +2269,6 @@ function AuthenticWebsiteRenderer({ content, searchQuery, currentDoc, cleanHost,
           }
         })}
       </article>
-      )}
 
       {/* Audit Footnote */}
       <div className="p-4 rounded-xl bg-surface border border-border flex items-center justify-between gap-3 text-xs font-mono text-muted flex-wrap">
