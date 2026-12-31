@@ -14,6 +14,7 @@ import {
 import { openAndPrintApiReport } from '@/lib/generators/apiPdfReportGenerator';
 import { getApiServicesCount } from '@/lib/apiCountHelper';
 import { getApiEndpointsBreakdown, formatResourceName } from '@/lib/apiBreakdownHelper';
+import { getSubdomainsInventory, formatExactCount } from '@/lib/subdomainsHelper';
 import ApiBreakdownModal from '@/components/ApiBreakdownModal';
 import SubdomainsModal from '@/components/SubdomainsModal';
 import ApiFlowModal from '@/components/ApiFlowModal';
@@ -571,73 +572,19 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
     return endpoints.map((ep) => enrichEndpoint(ep, tables, tableLookup));
   }, [endpoints, tables, tableLookup]);
 
-  const distinctSubdomains = useMemo(() => {
-    const subs = new Set();
-    const addSub = (s) => {
-      if (!s || typeof s !== 'string') return;
-      let clean = s.toLowerCase().trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
-      if (clean.startsWith('www.')) clean = clean.slice(4);
-      if (clean) subs.add(clean);
+  const subdomainsInventory = useMemo(() => {
+    const mergedSource = {
+      ...(rawAnalysisData || data || {}),
+      code: {
+        ...((rawAnalysisData || data || {})?.code || {}),
+        endpoints: allEnrichedEndpoints
+      },
+      endpoints: allEnrichedEndpoints
     };
-
-    allEnrichedEndpoints.forEach((e) => {
-      if (e.subdomain) addSub(e.subdomain);
-    });
-    const srcData = rawAnalysisData || data || {};
-    if (Array.isArray(srcData.crawlerTelemetry?.subdomains)) {
-      srcData.crawlerTelemetry.subdomains.forEach(addSub);
-    }
-    if (Array.isArray(srcData.subdomains)) {
-      srcData.subdomains.forEach(addSub);
-    }
-    if (Array.isArray(srcData.techStack?.backend?.subdomains)) {
-      srcData.techStack.backend.subdomains.forEach(addSub);
-    }
-    if (Array.isArray(data?.techStack?.backend?.subdomains)) {
-      data.techStack.backend.subdomains.forEach(addSub);
-    }
-    if (Array.isArray(srcData.crawlerTelemetry?.backendDomains)) {
-      srcData.crawlerTelemetry.backendDomains.forEach(addSub);
-    }
-    if (Array.isArray(srcData.openApiSpec?.servers)) {
-      srcData.openApiSpec.servers.forEach((srv) => srv?.url && addSub(srv.url));
-    }
-    if (Array.isArray(srcData.openApiSpec?.['x-subdomains'])) {
-      srcData.openApiSpec['x-subdomains'].forEach(addSub);
-    }
-    if (Array.isArray(srcData.infra?.subdomains)) {
-      srcData.infra.subdomains.forEach(addSub);
-    }
-    if (Array.isArray(data?.infra?.subdomains)) {
-      data.infra.subdomains.forEach(addSub);
-    }
-    if (Array.isArray(data?.subdomains)) {
-      data.subdomains.forEach(addSub);
-    }
-
-    const primaryCandidate = (() => {
-      const candidates = [srcData.projectPath, srcData.projectName, srcData.targetUrl, srcData.crawlerTelemetry?.targetUrl, data?.projectPath, data?.projectName, data?.targetUrl];
-      for (const c of candidates) {
-        if (c && typeof c === 'string') {
-          try {
-            const h = new URL(c.startsWith('http') ? c : `https://${c}`).hostname.toLowerCase().replace(/^www\./, '');
-            if (h && h.includes('.')) return h;
-          } catch { }
-        }
-      }
-      return null;
-    })();
-
-    if (primaryCandidate) {
-      addSub(primaryCandidate);
-    }
-
-    const list = Array.from(subs);
-    if (primaryCandidate && list.includes(primaryCandidate)) {
-      return [primaryCandidate, ...list.filter((s) => s !== primaryCandidate).sort()];
-    }
-    return list.sort();
+    return getSubdomainsInventory(mergedSource);
   }, [allEnrichedEndpoints, rawAnalysisData, data]);
+
+  const distinctSubdomains = subdomainsInventory.allSubdomains;
 
   const apiStats = useMemo(() => {
     let high = 0, medium = 0, low = 0, connected = 0;
@@ -1094,7 +1041,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
           <>
             <div className="py-2 sm:py-0 px-4">
               <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-extrabold text-brand font-mono">{apisCount}</span>
+                <span className="text-2xl font-extrabold text-brand font-mono">{formatExactCount(apisCount)}</span>
                 <span className="text-[10px] font-bold text-brand font-mono bg-brand/10 px-1.5 py-0.5 rounded border border-brand/20">
                   DOMAINS
                 </span>
@@ -1108,7 +1055,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
             <div className="py-2 sm:py-0 px-4">
               <div className="flex items-baseline gap-2">
                 <span className="text-2xl font-extrabold text-emerald-400 font-mono">
-                  {apiStats.genuineCount || apiStats.normalCount || endpoints.length}
+                  {formatExactCount(apiStats.genuineCount ?? apiStats.normalCount ?? endpoints.length)}
                 </span>
                 <span className="text-[10px] font-bold text-emerald-500 font-mono bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">
                   REST APIS
@@ -1123,7 +1070,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
             <div className="py-2 sm:py-0 px-4">
               <div className="flex items-baseline gap-2">
                 <span className="text-2xl font-extrabold text-cyan-400 font-mono">
-                  {apiStats.uiPageCount || (endpoints.length - (apiStats.genuineCount || apiStats.normalCount))}
+                  {formatExactCount(apiStats.uiPageCount ?? Math.max(0, endpoints.length - (apiStats.genuineCount ?? apiStats.normalCount ?? 0)))}
                 </span>
                 <span className="text-[10px] font-bold text-cyan-500 font-mono bg-cyan-500/10 px-1.5 py-0.5 rounded border border-cyan-500/20">
                   CLIENT
@@ -1138,7 +1085,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
             <div className="py-2 sm:py-0 px-4">
               <div className="flex items-baseline gap-2">
                 <span className="text-2xl font-extrabold text-foreground font-mono">
-                  {apiStats.deepCount || endpoints.length}
+                  {formatExactCount(apiStats.deepCount ?? endpoints.length)}
                 </span>
                 <span className="text-[10px] font-bold text-purple-500 font-mono bg-purple-500/10 px-1.5 py-0.5 rounded border border-purple-500/20">
                   TOTAL
@@ -1151,7 +1098,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
             </div>
 
             <div className="py-2 sm:py-0 px-4">
-              <div className="text-2xl font-extrabold text-foreground font-mono">{rawAnalysisData?.crawlerTelemetry?.chunksCrawledCount || 1}</div>
+              <div className="text-2xl font-extrabold text-foreground font-mono">{formatExactCount(rawAnalysisData?.crawlerTelemetry?.chunksCrawledCount || 1)}</div>
               <div className="text-[11px] font-medium text-muted flex items-center gap-1 mt-0.5">
                 <Layers2 className="h-3 w-3 text-blue-500" />
                 <span>Code Chunks</span>
@@ -1161,7 +1108,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
         ) : (
           <>
             <div className="py-2 sm:py-0 px-4">
-              <div className="text-2xl font-extrabold text-foreground font-mono">{tables.length}</div>
+              <div className="text-2xl font-extrabold text-foreground font-mono">{formatExactCount(tables.length)}</div>
               <div className="text-[11px] font-medium text-muted flex items-center gap-1 mt-0.5">
                 <Database className="h-3 w-3 text-violet-500" />
                 <span>Database Tables</span>
@@ -1169,7 +1116,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
             </div>
 
             <div className="py-2 sm:py-0 px-4">
-              <div className="text-2xl font-extrabold text-foreground font-mono">{apisCount}</div>
+              <div className="text-2xl font-extrabold text-foreground font-mono">{formatExactCount(apisCount)}</div>
               <div className="text-[11px] font-medium text-muted flex items-center gap-1 mt-0.5">
                 <Cpu className="h-3 w-3 text-brand" />
                 <span>API Modules</span>
@@ -1177,7 +1124,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
             </div>
 
             <div className="py-2 sm:py-0 px-4">
-              <div className="text-2xl font-extrabold text-foreground font-mono">{endpoints.length}</div>
+              <div className="text-2xl font-extrabold text-foreground font-mono">{formatExactCount(endpoints.length)}</div>
               <div className="text-[11px] font-medium text-muted flex items-center gap-1 mt-0.5">
                 <Code2 className="h-3 w-3 text-cyan-500" />
                 <span>API Endpoints</span>
@@ -1185,7 +1132,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
             </div>
 
             <div className="py-2 sm:py-0 px-4">
-              <div className="text-2xl font-extrabold text-foreground font-mono">{data?.functions?.length || 0}</div>
+              <div className="text-2xl font-extrabold text-foreground font-mono">{formatExactCount(data?.functions?.length || 0)}</div>
               <div className="text-[11px] font-medium text-muted flex items-center gap-1 mt-0.5">
                 <Layers className="h-3 w-3 text-purple-500" />
                 <span>AST Functions</span>
@@ -1193,7 +1140,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
             </div>
 
             <div className="py-2 sm:py-0 px-4">
-              <div className="text-2xl font-extrabold text-foreground font-mono">{data?.metrics?.linesOfCode || 0}</div>
+              <div className="text-2xl font-extrabold text-foreground font-mono">{formatExactCount(data?.metrics?.linesOfCode || 0)}</div>
               <div className="text-[11px] font-medium text-muted flex items-center gap-1 mt-0.5">
                 <Terminal className="h-3 w-3 text-emerald-500" />
                 <span>Lines of Code</span>
@@ -1576,7 +1523,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
                   <div>
                     <span className="text-xs font-bold text-foreground">Digital Perimeter & Discovered Subdomains</span>
                     <span className="text-[10px] font-mono ml-2 px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-500/10 text-indigo-700 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-500/20 font-bold">
-                      {distinctSubdomains.length} {distinctSubdomains.length === 1 ? 'Domain' : 'Domains / Subdomains'}
+                      {formatExactCount(subdomainsInventory.counts.total)} {subdomainsInventory.counts.total === 1 ? 'Domain' : 'Domains / Subdomains'}
                     </span>
                   </div>
                 </div>
@@ -1591,7 +1538,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
                     title="Open full searchable subdomains modal with Live & Historical tags"
                   >
                     <Globe className="h-3 w-3" />
-                    <span>View All ({distinctSubdomains.length}) in Modal</span>
+                    <span>View All ({formatExactCount(subdomainsInventory.counts.total)}) in Modal</span>
                   </button>
                 </div>
               </div>

@@ -446,6 +446,37 @@ export async function POST(request) {
                       result.code.endpoints = derived;
                       if (result.code.stats) result.code.stats.totalEndpoints = derived.length;
                     }
+                    if (result.openApiSpec?.paths && Object.keys(result.openApiSpec.paths).length > 500) {
+                      const compactedPaths = {};
+                      for (const [p, methodsObj] of Object.entries(result.openApiSpec.paths)) {
+                        if (!methodsObj || typeof methodsObj !== 'object') continue;
+                        compactedPaths[p] = {};
+                        for (const [m, op] of Object.entries(methodsObj)) {
+                          if (typeof op === 'object' && op !== null) {
+                            compactedPaths[p][m] = {
+                              summary: op.summary || op.description || '',
+                              'x-subdomain': op['x-subdomain'] || null,
+                              'x-discovery-scope': op['x-discovery-scope'] || undefined
+                            };
+                          } else {
+                            compactedPaths[p][m] = op;
+                          }
+                        }
+                      }
+                      result.openApiSpec = {
+                        ...result.openApiSpec,
+                        paths: compactedPaths
+                      };
+                    }
+                    if (result.crawlerTelemetry) {
+                      delete result.crawlerTelemetry.endpoints;
+                    }
+                    if (crawlResult.telemetry) {
+                      delete crawlResult.telemetry.endpoints;
+                    }
+                    if (result.code?.endpoints) {
+                      result.endpoints = result.code.endpoints;
+                    }
                     if (!crawlResult.sqlSchema) {
                       result.schema = { tables: [], relationships: [] };
                     }

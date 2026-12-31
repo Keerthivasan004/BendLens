@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { openAndPrintApiReport } from '@/lib/generators/apiPdfReportGenerator';
 import { getApiServicesCount } from '@/lib/apiCountHelper';
+import { getSubdomainsInventory, formatExactCount } from '@/lib/subdomainsHelper';
 import ApiBreakdownModal from '@/components/ApiBreakdownModal';
 import SubdomainsModal from '@/components/SubdomainsModal';
 import LegalDocumentsModal from '@/components/LegalDocumentsModal';
@@ -158,12 +159,12 @@ export default function Header({
                 </span>
                 <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0">
                   <FileCode className="h-3.5 w-3.5 text-brand shrink-0" />
-                  <span><strong className="text-foreground font-mono">{analysisData.scannedFilesCount}</strong> files</span>
+                  <span><strong className="text-foreground font-mono">{formatExactCount(analysisData.scannedFilesCount || 0)}</strong> files</span>
                 </span>
                 <span className="h-3 w-px bg-border hidden sm:block shrink-0" />
                 <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0">
                   <Database className="h-3.5 w-3.5 text-violet-500 shrink-0" />
-                  <span><strong className="text-foreground font-mono">{analysisData.schema?.tables?.length || 0}</strong> tables</span>
+                  <span><strong className="text-foreground font-mono">{formatExactCount(analysisData.schema?.tables?.length || 0)}</strong> tables</span>
                 </span>
                 <span className="h-3 w-px bg-border hidden sm:block shrink-0" />
                 {(() => {
@@ -173,110 +174,40 @@ export default function Header({
                       <button
                         onClick={() => setShowApiBreakdown(true)}
                         className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-violet-500/[0.08] hover:bg-violet-500/[0.16] border border-violet-500/20 hover:border-violet-500/40 text-violet-700 dark:text-violet-300 transition-all cursor-pointer group whitespace-nowrap shrink-0"
-                        title={`${apisCount} Discovered Backend APIs — Click to inspect which API has how many endpoints and all endpoint names`}
+                        title={`${formatExactCount(apisCount)} Discovered Backend APIs — Click to inspect which API has how many endpoints and all endpoint names`}
                       >
                         <Cpu className="h-3.5 w-3.5 text-violet-500 dark:text-violet-400 shrink-0 group-hover:scale-110 transition-transform" />
-                        <span><strong className="text-violet-700 dark:text-violet-400 font-mono">{apisCount}</strong> {apisCount === 1 ? 'API' : 'APIs'}</span>
+                        <span><strong className="text-violet-700 dark:text-violet-400 font-mono">{formatExactCount(apisCount)}</strong> {apisCount === 1 ? 'API' : 'APIs'}</span>
                         <ChevronRight className="h-2.5 w-2.5 text-violet-400/60 group-hover:text-violet-400 group-hover:translate-x-0.5 transition-all" />
                       </button>
                       <span className="h-3 w-px bg-border hidden sm:block shrink-0" />
                       {(() => {
-                        const subdomainsList = (() => {
-                          const set = new Set();
-                          const add = (s) => {
-                            if (!s || typeof s !== 'string') return;
-                            let clean = s.toLowerCase().trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
-                            if (clean.startsWith('www.')) clean = clean.slice(4);
-                            if (clean) set.add(clean);
-                          };
-                          if (Array.isArray(analysisData.crawlerTelemetry?.subdomains)) {
-                            analysisData.crawlerTelemetry.subdomains.forEach(add);
-                          }
-                          if (Array.isArray(analysisData.subdomains)) {
-                            analysisData.subdomains.forEach(add);
-                          }
-                          if (Array.isArray(analysisData.techStack?.backend?.subdomains)) {
-                            analysisData.techStack.backend.subdomains.forEach(add);
-                          }
-                          if (Array.isArray(analysisData.crawlerTelemetry?.techStack?.backend?.subdomains)) {
-                            analysisData.crawlerTelemetry.techStack.backend.subdomains.forEach(add);
-                          }
-                          if (Array.isArray(analysisData.crawlerTelemetry?.backendDomains)) {
-                            analysisData.crawlerTelemetry.backendDomains.forEach(add);
-                          }
-                          if (Array.isArray(analysisData.openApiSpec?.servers)) {
-                            analysisData.openApiSpec.servers.forEach(srv => srv?.url && add(srv.url));
-                          }
-                          if (Array.isArray(analysisData.openApiSpec?.['x-subdomains'])) {
-                            analysisData.openApiSpec['x-subdomains'].forEach(add);
-                          }
-                          if (Array.isArray(analysisData.infra?.subdomains)) {
-                            analysisData.infra.subdomains.forEach(add);
-                          }
-                          if (Array.isArray(analysisData.code?.endpoints)) {
-                            analysisData.code.endpoints.forEach(e => {
-                              if (e.subdomain) add(e.subdomain);
-                            });
-                          }
-                          const primaryCandidate = (() => {
-                            const candidates = [analysisData.projectPath, analysisData.projectName, analysisData.targetUrl, analysisData.crawlerTelemetry?.targetUrl];
-                            for (const c of candidates) {
-                              if (c && typeof c === 'string') {
-                                try {
-                                  const h = new URL(c.startsWith('http') ? c : `https://${c}`).hostname.toLowerCase().replace(/^www\./, '');
-                                  if (h && h.includes('.')) return h;
-                                } catch { }
-                              }
-                            }
-                            return null;
-                          })();
-                          if (primaryCandidate) {
-                            add(primaryCandidate);
-                          }
-                          const list = Array.from(set);
-                          if (primaryCandidate && list.includes(primaryCandidate)) {
-                            return [primaryCandidate, ...list.filter(s => s !== primaryCandidate).sort()];
-                          }
-                          return list.sort();
-                        })();
+                        const subInv = getSubdomainsInventory(analysisData);
+                        const subdomainsList = subInv.allSubdomains;
+                        const totalSubs = subInv.counts.total;
+                        if (totalSubs === 0) return null;
 
-                        if (subdomainsList.length === 0) return null;
-
-                        const statusMap = analysisData.subdomainStatusMap || analysisData.crawlerTelemetry?.subdomainStatusMap || {};
-                        const liveSet = new Set(analysisData.liveSubdomains || analysisData.crawlerTelemetry?.liveSubdomains || []);
-                        const primaryCandidateHost = (() => {
-                          const candidates = [analysisData.projectPath, analysisData.projectName, analysisData.targetUrl, analysisData.crawlerTelemetry?.targetUrl];
-                          for (const c of candidates) {
-                            if (c && typeof c === 'string') {
-                              try {
-                                const h = new URL(c.startsWith('http') ? c : `https://${c}`).hostname.toLowerCase().replace(/^www\./, '');
-                                if (h && h.includes('.')) return h;
-                              } catch { }
-                            }
-                          }
-                          return subdomainsList[0] || null;
-                        })();
-                        const liveCount = subdomainsList.filter(s => liveSet.has(s) || statusMap[s] === 'live' || s === primaryCandidateHost).length;
-                        const histCount = Math.max(0, subdomainsList.length - liveCount);
+                        const liveCount = subInv.counts.live;
+                        const histCount = subInv.counts.historical;
 
                         return (
                           <>
                             <button
                               onClick={() => setShowSubdomainsModal(true)}
                               className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 dark:bg-indigo-500/[0.08] dark:hover:bg-indigo-500/15 dark:border-indigo-500/20 hover:dark:border-indigo-500/40 text-indigo-700 dark:text-indigo-400 whitespace-nowrap shrink-0 transition-all cursor-pointer group"
-                              title={`Discovered Subdomains (${subdomainsList.length}${histCount > 0 ? `: ${liveCount} Live · ${histCount} Historical` : ''}):\n${subdomainsList.slice(0, 15).join('\n')}${subdomainsList.length > 15 ? `\n...and ${subdomainsList.length - 15} more` : ''}\n\nClick to view and search the full subdomains list with Live & Historical tags.`}
+                              title={`Discovered Subdomains (${formatExactCount(totalSubs)}${histCount > 0 ? `: ${formatExactCount(liveCount)} Live · ${formatExactCount(histCount)} Historical` : ''}):\n${subdomainsList.slice(0, 15).join('\n')}${totalSubs > 15 ? `\n...and ${formatExactCount(totalSubs - 15)} more` : ''}\n\nClick to view and search the full subdomains list with Live & Historical tags.`}
                             >
                               <Globe className="h-3 w-3 text-indigo-600 dark:text-indigo-400 shrink-0 group-hover:scale-110 transition-transform" />
                               <span className="text-[11px] font-mono font-bold">
-                                {subdomainsList.length} {subdomainsList.length === 1 ? 'Subdomain' : 'Subdomains'}
+                                {formatExactCount(totalSubs)} {totalSubs === 1 ? 'Subdomain' : 'Subdomains'}
                                 {histCount > 0 ? (
                                   <span className="text-indigo-900/80 dark:text-indigo-300 font-normal ml-1">
-                                    ({liveCount} Live · {histCount} Hist)
+                                    ({formatExactCount(liveCount)} Live · {formatExactCount(histCount)} Hist)
                                   </span>
                                 ) : subdomainsList.length <= 4 ? (
                                   <span className="text-indigo-900/80 dark:text-indigo-300 font-normal ml-1">({subdomainsList.join(', ')})</span>
                                 ) : (
-                                  <span className="text-indigo-900/80 dark:text-indigo-300 font-normal ml-1">({subdomainsList.slice(0, 3).join(', ')} +{subdomainsList.length - 3})</span>
+                                  <span className="text-indigo-900/80 dark:text-indigo-300 font-normal ml-1">({subdomainsList.slice(0, 3).join(', ')} +{formatExactCount(totalSubs - 3)})</span>
                                 )}
                               </span>
                             </button>
@@ -304,12 +235,12 @@ export default function Header({
                   <>
                     <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0" title="Normal Crawl: Baseline API endpoints discovered in entry bundles">
                       <CheckCircle2 className="h-3.5 w-3.5 text-cyan-500 shrink-0" />
-                      <span>Normal: <strong className="text-cyan-700 dark:text-cyan-400 font-mono">{normalCount}</strong></span>
+                      <span>Normal: <strong className="text-cyan-700 dark:text-cyan-400 font-mono">{formatExactCount(normalCount)}</strong></span>
                     </span>
                     <span className="h-3 w-px bg-border hidden sm:block shrink-0" />
                     <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0" title="Deep Crawl: Total API endpoints discovered across all code-split chunks">
                       <Sparkles className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                      <span>Deep: <strong className="text-emerald-700 dark:text-emerald-400 font-mono">{deepCount}</strong> endpoints</span>
+                      <span>Deep: <strong className="text-emerald-700 dark:text-emerald-400 font-mono">{formatExactCount(deepCount)}</strong> endpoints</span>
                     </span>
                     {(analysisData.techStack?.frontend?.framework || analysisData.crawlerTelemetry?.techStack?.frontend?.framework) && (
                       <>
@@ -355,13 +286,13 @@ export default function Header({
                 ) : (
                   <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0">
                     <Code2 className="h-3.5 w-3.5 text-rose-500 shrink-0" />
-                    <span><strong className="text-foreground font-mono">{analysisData.code?.endpoints?.length || analysisData.endpoints?.length || analysisData.crawlerTelemetry?.totalEndpointsCount || 0}</strong> endpoints</span>
+                    <span><strong className="text-foreground font-mono">{formatExactCount(analysisData.code?.endpoints?.length || analysisData.endpoints?.length || analysisData.crawlerTelemetry?.totalEndpointsCount || 0)}</strong> endpoints</span>
                   </span>
                 )}
                 <span className="h-3 w-px bg-border hidden sm:block shrink-0" />
                 <span className="flex items-center gap-1.5 px-1 text-muted whitespace-nowrap shrink-0">
                   <Activity className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-                  <span><strong className="text-foreground font-mono">{analysisData.graph?.stats?.totalNodes || 0}</strong> nodes</span>
+                  <span><strong className="text-foreground font-mono">{formatExactCount(analysisData.graph?.stats?.totalNodes || 0)}</strong> nodes</span>
                 </span>
               </div>
 

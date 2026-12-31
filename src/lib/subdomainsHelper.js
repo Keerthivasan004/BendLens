@@ -8,6 +8,12 @@
  * 4. Apex domain identification.
  */
 
+export function formatExactCount(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+  return num.toLocaleString('en-IN');
+}
+
 export function getSubdomainsInventory(data) {
   if (!data) {
     return {
@@ -23,24 +29,47 @@ export function getSubdomainsInventory(data) {
     };
   }
 
+  const primaryCandidate = (() => {
+    const candidates = [data.projectPath, data.projectName, data.targetUrl, data.crawlerTelemetry?.targetUrl];
+    for (const c of candidates) {
+      if (c && typeof c === 'string') {
+        try {
+          const h = new URL(c.startsWith('http') ? c : `https://${c}`).hostname.toLowerCase().replace(/^www\./, '');
+          if (h && h.includes('.')) return h;
+        } catch {}
+      }
+    }
+    return null;
+  })();
+
+  const targetApex = primaryCandidate ? (() => {
+    const parts = primaryCandidate.split('.');
+    if (parts.length <= 2) return primaryCandidate;
+    const secondLevelTlds = ['co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'co.in', 'net.in', 'org.in', 'gen.in', 'gov.in', 'ac.in', 'edu.in', 'com.au', 'net.au', 'org.au'];
+    const lastTwo = parts.slice(-2).join('.');
+    return secondLevelTlds.includes(lastTwo) ? parts.slice(-3).join('.') : parts.slice(-2).join('.');
+  })() : null;
+
   const set = new Set();
-  const add = (s) => {
+  const add = (s, enforceApex = false) => {
     if (!s || typeof s !== 'string') return;
     let clean = s.toLowerCase().trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
     if (clean.startsWith('www.')) clean = clean.slice(4);
-    if (clean && clean.includes('.')) set.add(clean);
+    if (!clean || !clean.includes('.')) return;
+    if (enforceApex && targetApex && clean !== targetApex && !clean.endsWith('.' + targetApex)) return;
+    set.add(clean);
   };
 
   const listFromPayload = data.subdomains || data.crawlerTelemetry?.subdomains || data.techStack?.backend?.subdomains || [];
-  if (Array.isArray(listFromPayload)) listFromPayload.forEach(add);
-  if (Array.isArray(data.liveSubdomains)) data.liveSubdomains.forEach(add);
-  if (Array.isArray(data.historicalSubdomains)) data.historicalSubdomains.forEach(add);
-  if (Array.isArray(data.crawlerTelemetry?.liveSubdomains)) data.crawlerTelemetry.liveSubdomains.forEach(add);
-  if (Array.isArray(data.crawlerTelemetry?.historicalSubdomains)) data.crawlerTelemetry.historicalSubdomains.forEach(add);
-  if (Array.isArray(data.crawlerTelemetry?.backendDomains)) data.crawlerTelemetry.backendDomains.forEach(add);
-  if (Array.isArray(data.techStack?.backend?.discoveredGateways)) data.techStack.backend.discoveredGateways.forEach(add);
-  if (Array.isArray(data.openApiSpec?.['x-subdomains'])) data.openApiSpec['x-subdomains'].forEach(add);
-  if (Array.isArray(data.infra?.subdomains)) data.infra.subdomains.forEach(add);
+  if (Array.isArray(listFromPayload)) listFromPayload.forEach(s => add(s, true));
+  if (Array.isArray(data.liveSubdomains)) data.liveSubdomains.forEach(s => add(s, true));
+  if (Array.isArray(data.historicalSubdomains)) data.historicalSubdomains.forEach(s => add(s, true));
+  if (Array.isArray(data.crawlerTelemetry?.liveSubdomains)) data.crawlerTelemetry.liveSubdomains.forEach(s => add(s, true));
+  if (Array.isArray(data.crawlerTelemetry?.historicalSubdomains)) data.crawlerTelemetry.historicalSubdomains.forEach(s => add(s, true));
+  if (Array.isArray(data.crawlerTelemetry?.backendDomains)) data.crawlerTelemetry.backendDomains.forEach(s => add(s, true));
+  if (Array.isArray(data.techStack?.backend?.discoveredGateways)) data.techStack.backend.discoveredGateways.forEach(s => add(s, true));
+  if (Array.isArray(data.openApiSpec?.['x-subdomains'])) data.openApiSpec['x-subdomains'].forEach(s => add(s, true));
+  if (Array.isArray(data.infra?.subdomains)) data.infra.subdomains.forEach(s => add(s, true));
 
   const endpointCounts = {};
   const endpointsMap = {};
@@ -64,7 +93,7 @@ export function getSubdomainsInventory(data) {
   if (Array.isArray(eps)) {
     eps.forEach(ep => {
       if (ep.subdomain) {
-        add(ep.subdomain);
+        add(ep.subdomain, true);
         countEndpoint(ep.subdomain, ep);
       }
     });
@@ -76,7 +105,7 @@ export function getSubdomainsInventory(data) {
         const cleanPath = routePath.startsWith('//') ? '/' + routePath.slice(2).split('/').slice(1).join('/') : routePath;
         Object.entries(methodsObj).forEach(([method, op]) => {
           if (op?.['x-subdomain']) {
-            add(op['x-subdomain']);
+            add(op['x-subdomain'], true);
             countEndpoint(op['x-subdomain'], {
               path: cleanPath,
               method: method.toUpperCase(),
@@ -89,21 +118,8 @@ export function getSubdomainsInventory(data) {
     });
   }
 
-  const primaryCandidate = (() => {
-    const candidates = [data.projectPath, data.projectName, data.targetUrl, data.crawlerTelemetry?.targetUrl];
-    for (const c of candidates) {
-      if (c && typeof c === 'string') {
-        try {
-          const h = new URL(c.startsWith('http') ? c : `https://${c}`).hostname.toLowerCase().replace(/^www\./, '');
-          if (h && h.includes('.')) return h;
-        } catch {}
-      }
-    }
-    return null;
-  })();
-
   if (primaryCandidate) {
-    add(primaryCandidate);
+    add(primaryCandidate, false);
   }
 
   const list = Array.from(set);
@@ -141,6 +157,11 @@ export function getSubdomainsInventory(data) {
     }
   });
 
+  const reportedCounts = data.subdomainCounts || data.crawlerTelemetry?.subdomainCounts || null;
+  const totalCount = Math.max(sorted.length, Number(reportedCounts?.total || 0));
+  const liveCount = Math.max(liveList.length, Number(reportedCounts?.live || 0));
+  const historicalCount = Math.max(histList.length, Math.max(0, totalCount - liveCount));
+
   return {
     apexDomain: apex,
     allSubdomains: sorted,
@@ -148,13 +169,13 @@ export function getSubdomainsInventory(data) {
     historicalSubdomains: histList,
     statusMap,
     counts: {
-      total: sorted.length,
-      live: liveList.length,
-      historical: histList.length
+      total: totalCount,
+      live: liveCount,
+      historical: historicalCount
     },
     endpointCounts,
     endpointsMap,
-    hasSubdomains: sorted.length > 0
+    hasSubdomains: totalCount > 0
   };
 }
 

@@ -10,6 +10,7 @@ import {
   Sparkles, ExternalLink, Box, Workflow
 } from 'lucide-react';
 import { getApiEndpointsBreakdown } from '@/lib/apiBreakdownHelper';
+import { formatExactCount } from '@/lib/subdomainsHelper';
 
 function getApiIcon(api) {
   const name = (api.name || '').toLowerCase();
@@ -165,7 +166,7 @@ export default function ApiBreakdownModal({ isOpen, onClose, analysisData, onOpe
                   API Services & Endpoints Breakdown
                 </h2>
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-violet-500/10 text-violet-400 border border-violet-500/25">
-                  {breakdown.totalApisCount} Distinct APIs · {breakdown.totalEndpointsCount} Endpoints
+                  {formatExactCount(breakdown.totalApisCount)} Distinct APIs · {formatExactCount(breakdown.totalEndpointsCount)} Endpoints
                 </span>
               </div>
               <p className="text-xs text-muted mt-0.5">
@@ -204,21 +205,21 @@ export default function ApiBreakdownModal({ isOpen, onClose, analysisData, onOpe
           <div className="px-3 py-1">
             <span className="text-[10px] uppercase font-semibold text-muted block">Discovered APIs</span>
             <div className="text-lg font-mono font-extrabold text-foreground mt-0.5">
-              {breakdown.totalApisCount}
+              {formatExactCount(breakdown.totalApisCount)}
               <span className="text-[10px] font-sans font-normal text-muted ml-1.5">services</span>
             </div>
           </div>
           <div className="px-3 py-1">
             <span className="text-[10px] uppercase font-semibold text-muted block">Total Endpoints</span>
             <div className="text-lg font-mono font-extrabold text-brand mt-0.5">
-              {breakdown.totalEndpointsCount}
+              {formatExactCount(breakdown.totalEndpointsCount)}
               <span className="text-[10px] font-sans font-normal text-muted ml-1.5">routes</span>
             </div>
           </div>
           <div className="px-3 py-1">
             <span className="text-[10px] uppercase font-semibold text-muted block">Average Density</span>
             <div className="text-lg font-mono font-extrabold text-cyan-700 dark:text-cyan-400 mt-0.5">
-              {breakdown.averageEndpointsPerApi}
+              {formatExactCount(breakdown.averageEndpointsPerApi)}
               <span className="text-[10px] font-sans font-normal text-muted ml-1.5">endpoints/API</span>
             </div>
           </div>
@@ -227,7 +228,7 @@ export default function ApiBreakdownModal({ isOpen, onClose, analysisData, onOpe
             <div className="text-sm font-mono font-bold text-violet-700 dark:text-violet-400 truncate mt-0.5" title={breakdown.maxEndpointsApi?.name}>
               {breakdown.maxEndpointsApi?.name || 'N/A'}
               {breakdown.maxEndpointsApi && (
-                <span className="text-[10px] font-normal text-muted ml-1">({breakdown.maxEndpointsApi.count})</span>
+                <span className="text-[10px] font-normal text-muted ml-1">({formatExactCount(breakdown.maxEndpointsApi.count)})</span>
               )}
             </div>
           </div>

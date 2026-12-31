@@ -307,19 +307,34 @@ export default function LegalDocumentsModal({
     } else if (legalDocuments) {
       setLiveDocs((prev) => {
         if (!prev) return legalDocuments;
-        const incomingHasP = Boolean(legalDocuments?.privacyPolicy?.content?.length > 80);
-        const incomingHasT = Boolean(legalDocuments?.termsOfService?.content?.length > 80);
-        const prevHasLiveP = Boolean(prev?.privacyPolicy?.content?.length > 80 && prev.privacyPolicy.source !== 'statutory_compliance_engine');
-        const prevHasLiveT = Boolean(prev?.termsOfService?.content?.length > 80 && prev.termsOfService.source !== 'statutory_compliance_engine');
-        if ((prevHasLiveP && !incomingHasP) || (prevHasLiveT && !incomingHasT)) {
-          return prev;
-        }
-        const incomingIsBetterP = incomingHasP && legalDocuments.privacyPolicy.source !== 'statutory_compliance_engine' && !prevHasLiveP;
-        const incomingIsBetterT = incomingHasT && legalDocuments.termsOfService.source !== 'statutory_compliance_engine' && !prevHasLiveT;
-        if (incomingIsBetterP || incomingIsBetterT || (!prev?.privacyPolicy?.content && incomingHasP) || (!prev?.termsOfService?.content && incomingHasT)) {
-          return legalDocuments;
-        }
-        return prev;
+        const pickDoc = (prevDoc, inDoc) => {
+          const prevHas = Boolean(prevDoc?.content?.length > 80);
+          const inHas = Boolean(inDoc?.content?.length > 80);
+          if (prevHas && !inHas) return prevDoc;
+          if (!prevHas && inHas) return inDoc;
+          if (!prevHas && !inHas) return prevDoc || inDoc || null;
+          const prevFallback = prevDoc.source === 'statutory_compliance_engine' || prevDoc.isFirewallResilient;
+          const inFallback = inDoc.source === 'statutory_compliance_engine' || inDoc.isFirewallResilient;
+          if (prevFallback && !inFallback) return inDoc;
+          if (!prevFallback && inFallback) return prevDoc;
+          return (inDoc.wordCount || 0) > (prevDoc.wordCount || 0) ? inDoc : prevDoc;
+        };
+        const mergedP = pickDoc(prev.privacyPolicy, legalDocuments.privacyPolicy);
+        const mergedT = pickDoc(prev.termsOfService, legalDocuments.termsOfService);
+        const prevPols = Array.isArray(prev.policies) ? prev.policies : [];
+        const inPols = Array.isArray(legalDocuments.policies) ? legalDocuments.policies : [];
+        const mergedPolicies = inPols.length > prevPols.length ? inPols : prevPols;
+        return {
+          ...prev,
+          ...legalDocuments,
+          privacyPolicy: mergedP,
+          termsOfService: mergedT,
+          policies: mergedPolicies,
+          policiesCount: mergedPolicies.length,
+          discoveredPrivacyUrl: prev.discoveredPrivacyUrl || legalDocuments.discoveredPrivacyUrl || null,
+          discoveredTermsUrl: prev.discoveredTermsUrl || legalDocuments.discoveredTermsUrl || null,
+          hasLegalDocuments: Boolean(mergedP || mergedT || mergedPolicies.length > 0)
+        };
       });
     }
     const pLive = Boolean(
@@ -479,53 +494,153 @@ export default function LegalDocumentsModal({
       };
     };
 
+    const parseHtmlFallbackLegal = (rawHtml, docUrl, fallbackTitle, docType) => {
+      if (!rawHtml || rawHtml.length < 400 || typeof DOMParser === 'undefined') return null;
+      const lower = rawHtml.toLowerCase();
+      if (
+        lower.includes('<title>access denied') ||
+        lower.includes('<title>just a moment') ||
+        lower.includes('<title>attention required') ||
+        lower.includes('<title>404') ||
+        lower.includes('performing security verification')
+      ) {
+        return null;
+      }
+      try {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(rawHtml, 'text/html');
+        const title = (doc.querySelector('title')?.textContent || fallbackTitle).trim();
+        const titleLower = title.toLowerCase();
+        const relevant = docType === 'privacy'
+          ? (titleLower.includes('privacy') || titleLower.includes('data protection'))
+          : (titleLower.includes('terms') || titleLower.includes('condition') || titleLower.includes('agreement'));
+        if (!relevant) return null;
+        doc.querySelectorAll('script, style, noscript, svg, iframe, nav, header, footer').forEach((el) => el.remove());
+        const root = doc.querySelector('main, article') || doc.body;
+        const lines = [];
+        const walk = (node) => {
+          if (!node) return;
+          if (node.nodeType === Node.TEXT_NODE) {
+            const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
+            if (t) lines.push(t);
+            return;
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const tag = node.tagName.toLowerCase();
+          if (/^h[1-6]$/.test(tag)) {
+            const level = Math.min(3, Number(tag[1]) || 2);
+            const hText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+            if (hText) lines.push(`\n${'#'.repeat(level)} ${hText}\n`);
+            return;
+          }
+          if (tag === 'li') {
+            const liText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+            if (liText) lines.push(`- ${liText}`);
+            return;
+          }
+          if (tag === 'p' || tag === 'blockquote') {
+            const pText = (node.textContent || '').replace(/\s+/g, ' ').trim();
+            if (pText) lines.push(`\n${pText}\n`);
+            return;
+          }
+          for (const child of node.childNodes) walk(child);
+        };
+        walk(root);
+        const cleaned = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+        const words = cleaned.split(/\s+/).filter(Boolean);
+        if (words.length < 80) return null;
+        return {
+          title,
+          url: docUrl,
+          path: (() => { try { return new URL(docUrl).pathname; } catch { return '/'; } })(),
+          content: cleaned,
+          wordCount: words.length,
+          charCount: cleaned.length,
+          readingTimeMinutes: Math.ceil(words.length / 220),
+          excerpt: cleaned.slice(0, 320) + '...',
+          keyClauses: [],
+          source: 'browser_relay_live',
+          isFirewallResilient: false,
+          firewallStatus: 'Recovered via Browser CORS Relay'
+        };
+      } catch {
+        return null;
+      }
+    };
+
     const probeUrlDirect = async (docUrl, fallbackTitle, docType) => {
-      // Browser-side recovery only uses CORS-enabled r.jina.ai (markdown.new has no Access-Control-Allow-Origin header
-      // and is used strictly server-side in universalApiCrawler.js).
+      // 1. Primary CORS-enabled browser relay (r.jina.ai)
+      let jinaStatus = 'error';
       try {
         const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 6500);
+        const t = setTimeout(() => ctrl.abort(), 5500);
         const r = await fetch(`https://r.jina.ai/${docUrl}`, {
           headers: { 'Accept': 'text/plain, text/markdown' },
           signal: ctrl.signal
         });
         clearTimeout(t);
         if (!r.ok) {
-          return { status: r.status === 429 ? 'rate_limited' : 'error', doc: null };
+          jinaStatus = r.status === 429 ? 'rate_limited' : 'error';
+        } else {
+          const text = await r.text();
+          if (/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) || /target url returned error 403/i.test(text)) {
+            return { status: 'denied', doc: null };
+          }
+          const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
+          if (parsed) return { status: 'ok', doc: parsed };
+          jinaStatus = 'miss';
         }
-        const text = await r.text();
-        if (/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) || /target url returned error 403/i.test(text)) {
-          return { status: 'denied', doc: null };
-        }
-        const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
-        return { status: parsed ? 'ok' : 'miss', doc: parsed };
       } catch {
-        return { status: 'error', doc: null };
+        jinaStatus = 'error';
       }
+
+      // 2. Secondary CORS HTML fallback (allorigins) only when r.jina.ai rate-limited or errored (never on explicit 404/miss or WAF denial)
+      if (jinaStatus === 'rate_limited' || jinaStatus === 'error') {
+        try {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 4000);
+          const r = await fetch(`https://api.allorigins.win/raw?url=${encodeURIComponent(docUrl)}`, {
+            signal: ctrl.signal
+          });
+          clearTimeout(t);
+          if (r.ok) {
+            const html = await r.text();
+            const parsedHtml = parseHtmlFallbackLegal(html, docUrl, fallbackTitle, docType);
+            if (parsedHtml) return { status: 'ok', doc: parsedHtml };
+          }
+        } catch { }
+      }
+      return { status: jinaStatus, doc: null };
     };
 
     const probeDoc = async (discoveredUrls, paths, fallbackTitle, docType) => {
-      // 1. Always try real discovered policy URLs from the crawl first (zero guesswork)
+      const startMs = Date.now();
       const uniqueDiscovered = Array.from(new Set((discoveredUrls || []).filter(Boolean)));
-      for (const dUrl of uniqueDiscovered.slice(0, 3)) {
-        const res = await probeUrlDirect(dUrl, fallbackTitle, docType);
-        if (res.doc) return res.doc;
-        if (res.status === 'rate_limited') return null;
+      // 1. Always try real discovered policy URLs from the crawl first (in parallel)
+      if (uniqueDiscovered.length > 0) {
+        const discResults = await Promise.all(
+          uniqueDiscovered.slice(0, 3).map(dUrl => probeUrlDirect(dUrl, fallbackTitle, docType))
+        );
+        const foundDisc = discResults.find(r => r?.doc);
+        if (foundDisc) return foundDisc.doc;
+        if (discResults.some(r => r?.status === 'rate_limited')) return null;
       }
 
-      // 2. Fallback to top canonical paths (fail fast after 2 consecutive firewall denials on the same host)
+      // 2. Fallback to top canonical paths in parallel batches of 3 (fail fast after 2 firewall denials on the same host)
       for (const baseOrigin of origins) {
         let accessDeniedCount = 0;
-        for (const p of paths) {
-          const docUrl = `${baseOrigin}${p}`;
-          if (uniqueDiscovered.includes(docUrl)) continue;
-          const res = await probeUrlDirect(docUrl, fallbackTitle, docType);
-          if (res.doc) return res.doc;
-          if (res.status === 'rate_limited') return null;
-          if (res.status === 'denied') {
-            accessDeniedCount++;
-            if (accessDeniedCount >= 2) break;
-          }
+        const candidates = paths
+          .map(p => `${baseOrigin}${p}`)
+          .filter(u => !uniqueDiscovered.includes(u));
+        for (let i = 0; i < candidates.length; i += 3) {
+          if (Date.now() - startMs > 10000) break;
+          const batch = candidates.slice(i, i + 3);
+          const batchResults = await Promise.all(batch.map(u => probeUrlDirect(u, fallbackTitle, docType)));
+          const found = batchResults.find(r => r?.doc);
+          if (found) return found.doc;
+          if (batchResults.some(r => r?.status === 'rate_limited')) return null;
+          accessDeniedCount += batchResults.filter(r => r?.status === 'denied').length;
+          if (accessDeniedCount >= 2) break;
         }
       }
       return null;
@@ -582,7 +697,10 @@ export default function LegalDocumentsModal({
     let serverTerms = null;
     let serverErrMsg = null;
     try {
-      const res = await fetch(`/api/legal?url=${encodeURIComponent(effectiveUrl)}`);
+      const apiCtrl = new AbortController();
+      const apiTimer = setTimeout(() => apiCtrl.abort(), 24000);
+      const res = await fetch(`/api/legal?url=${encodeURIComponent(effectiveUrl)}`, { signal: apiCtrl.signal });
+      clearTimeout(apiTimer);
       if (!res.ok) {
         throw new Error(`Legal API returned HTTP ${res.status}`);
       }
@@ -695,7 +813,14 @@ export default function LegalDocumentsModal({
       } catch { }
     }
 
-    if (serverErrMsg) setLoadError(serverErrMsg);
+    if (serverErrMsg) {
+      const hasAnyDocNow = Boolean(
+        serverPrivacy || serverTerms ||
+        liveDocs?.privacyPolicy || liveDocs?.termsOfService ||
+        legalDocuments?.privacyPolicy || legalDocuments?.termsOfService
+      );
+      if (!hasAnyDocNow) setLoadError(serverErrMsg);
+    }
     setIsLoading(false);
   };
 

@@ -7,7 +7,7 @@ import {
   ShieldCheck, AlertCircle, Filter, ArrowUpDown,
   Download, Archive, Radio, Activity, Workflow
 } from 'lucide-react';
-import { getSubdomainsInventory } from '@/lib/subdomainsHelper';
+import { getSubdomainsInventory, formatExactCount } from '@/lib/subdomainsHelper';
 
 export default function SubdomainsModal({ isOpen, onClose, analysisData }) {
   const [mounted, setMounted] = useState(false);
@@ -147,18 +147,18 @@ export default function SubdomainsModal({ isOpen, onClose, analysisData }) {
                   Discovered Subdomains & Digital Perimeter
                 </h2>
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-indigo-500/10 text-indigo-400 border border-indigo-500/25">
-                  {inventory.counts.total} Total Subdomains
+                  {formatExactCount(inventory.counts.total)} Total Subdomains
                 </span>
                 {inventory.counts.live > 0 && (
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/25 flex items-center gap-1">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    {inventory.counts.live} Live Active
+                    {formatExactCount(inventory.counts.live)} Live Active
                   </span>
                 )}
                 {inventory.counts.historical > 0 && (
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500/10 text-amber-400 border border-amber-500/25 flex items-center gap-1">
                     <Archive className="w-3 h-3 text-amber-400" />
-                    {inventory.counts.historical} Historical OSINT
+                    {formatExactCount(inventory.counts.historical)} Historical OSINT
                   </span>
                 )}
               </div>
@@ -239,7 +239,7 @@ export default function SubdomainsModal({ isOpen, onClose, analysisData }) {
                   : 'bg-surface-raised hover:bg-surface-subtle text-muted hover:text-foreground border-border'
               }`}
             >
-              All ({inventory.counts.total})
+              All ({formatExactCount(inventory.counts.total)})
             </button>
 
             <button
@@ -252,7 +252,7 @@ export default function SubdomainsModal({ isOpen, onClose, analysisData }) {
               }`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              <span>Live Active ({inventory.counts.live})</span>
+              <span>Live Active ({formatExactCount(inventory.counts.live)})</span>
             </button>
 
             {inventory.counts.historical > 0 && (
@@ -266,7 +266,7 @@ export default function SubdomainsModal({ isOpen, onClose, analysisData }) {
                 }`}
               >
                 <Archive className="w-3 h-3 text-amber-400" />
-                <span>Historical Archive ({inventory.counts.historical})</span>
+                <span>Historical Archive ({formatExactCount(inventory.counts.historical)})</span>
               </button>
             )}
 
@@ -281,7 +281,7 @@ export default function SubdomainsModal({ isOpen, onClose, analysisData }) {
                 }`}
               >
                 <Workflow className="w-3 h-3 text-violet-400" />
-                <span>With Endpoints ({withEndpointsCount})</span>
+                <span>With Endpoints ({formatExactCount(withEndpointsCount)})</span>
               </button>
             )}
 
@@ -307,8 +307,8 @@ export default function SubdomainsModal({ isOpen, onClose, analysisData }) {
         {/* Subdomains Count & Showing Label */}
         <div className="px-5 py-2 bg-surface-raised/20 border-b border-border/60 flex items-center justify-between text-[11px] font-mono text-muted">
           <span>
-            Showing <strong className="text-foreground">{filteredSubdomains.length}</strong> of{' '}
-            <strong className="text-foreground">{inventory.counts.total}</strong> subdomains
+            Showing <strong className="text-foreground">{formatExactCount(filteredSubdomains.length)}</strong> of{' '}
+            <strong className="text-foreground">{formatExactCount(inventory.counts.total)}</strong> subdomains
             {searchQuery && ` matching "${searchQuery}"`}
           </span>
           <span className="hidden sm:inline text-[10px]">

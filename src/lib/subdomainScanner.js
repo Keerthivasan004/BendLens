@@ -693,7 +693,7 @@ class SubdomainScanner {
     // to harvest mega-domain perimeters (1,900 - 16,000+ subdomains) without triggering 429 bursts.
     // Dynamically extend budget ONLY when actively streaming a mega-domain (>= 500 unique hits) so small domains stay fast.
     const shouldFetchMore = (Array.isArray(page1Items) && page1Items.length >= 100);
-    const maxPages = isServerlessEnv ? 45 : 60;
+    const maxPages = isServerlessEnv ? 35 : 60;
     const step = sawRateLimit ? 2 : 3;
     const candidateBatches = [];
     if (shouldFetchMore) {
@@ -708,7 +708,7 @@ class SubdomainScanner {
     let consecutiveEmptyBatches = 0;
     for (const batch of candidateBatches) {
       if (discovered.size >= 500) {
-        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 22000 : 45000);
+        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 15000 : 45000);
       }
       if (effectiveBudget - (Date.now() - startTime) < 1200) break;
       const beforeSize = discovered.size;
@@ -844,7 +844,7 @@ class SubdomainScanner {
             }
           }
         }
-        if (isServerlessEnv && discovered.size >= 5000) break;
+        if (isServerlessEnv && discovered.size >= 500000) break;
       }
 
       return Array.from(discovered);
@@ -1952,7 +1952,7 @@ class SubdomainScanner {
         : (isServerlessEnv
           ? Math.min(profile.dnsLookupConcurrency || 200, 220)
           : Math.min(profile.dnsLookupConcurrency || 180, 220)));
-    const candidateLimit = Math.max(profile.subdomainCandidateLimit || maxCandidates, isServerlessEnv ? 100000 : 250000);
+    const candidateLimit = Math.max(profile.subdomainCandidateLimit || maxCandidates, isServerlessEnv ? 500000 : 1000000);
 
     const previouslyVerifiedLive = SubdomainScanner.perimeterCache?.get(apexDomain) || new Set();
     const hasLargeVerifiedCache = previouslyVerifiedLive.size >= 50;
@@ -2010,7 +2010,7 @@ class SubdomainScanner {
     let index = 0;
     // Calibrated DNS timeout (600-1200ms) with cross-resolver retry so live subdomains never get falsely marked historical
     const candidateTimeout = Math.min(1200, Math.max(600, profile.candidateTimeout || 900));
-    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? (isServerlessEnv ? 22000 : 40000) : (useDoH ? 14000 : 18000));
+    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? (isServerlessEnv ? 16000 : 40000) : (useDoH ? 12000 : 16000));
     const timedOutCandidates = [];
 
     async function worker() {
@@ -2291,8 +2291,8 @@ class SubdomainScanner {
         pChaos.then(() => (candidateSet.size >= 5000 ? new Promise((r) => setTimeout(r, 4000)) : pFastHarvest))
       ]);
       const slowWaitMs = candidateSet.size >= 5000
-        ? (profile.isServerless ? 6500 : 18000)
-        : (profile.isServerless ? 14000 : 20000);
+        ? (profile.isServerless ? 4000 : 18000)
+        : (profile.isServerless ? 10000 : 20000);
       await Promise.race([
         pAllPassive,
         new Promise((resolve) => setTimeout(resolve, slowWaitMs))
@@ -2304,7 +2304,7 @@ class SubdomainScanner {
       // Drain any slow passive vector that completed while DNS validation was running
       await Promise.race([
         pAllPassive,
-        new Promise((resolve) => setTimeout(resolve, profile.isServerless ? 1200 : 2500))
+        new Promise((resolve) => setTimeout(resolve, profile.isServerless ? 400 : 2500))
       ]);
 
       // Guaranteed inclusion of cryptographically certified TLS SAN subdomains

@@ -168,9 +168,9 @@ export default function CrawlerAccuracyProofModal({ isOpen, onClose, analysisDat
                 <span>•</span>
                 <span>AST Scan: <span className="text-emerald-400 font-mono font-bold">{(proof.crawlDurationMs / 1000).toFixed(1)}s</span></span>
                 <span>•</span>
-                <span>Endpoints: <strong className="text-emerald-400 font-mono font-bold">{proof.genuineEndpointsCount || proof.genuineApisCount}</strong></span>
+                <span>Endpoints: <strong className="text-emerald-400 font-mono font-bold">{Number(proof.genuineEndpointsCount || proof.genuineApisCount || 0).toLocaleString('en-IN')}</strong></span>
                 <span>•</span>
-                <span>APIs: <strong className="text-brand font-mono font-bold">{proof.apisCount}</strong></span>
+                <span>APIs: <strong className="text-brand font-mono font-bold">{Number(proof.apisCount || 0).toLocaleString('en-IN')}</strong></span>
               </p>
             </div>
           </div>
@@ -212,8 +212,8 @@ export default function CrawlerAccuracyProofModal({ isOpen, onClose, analysisDat
               <span>Verified Genuine Endpoints</span>
             </div>
             <div className="text-xl sm:text-2xl font-extrabold text-foreground font-mono mt-1">
-              {proof.genuineEndpointsCount || proof.genuineApisCount}
-              <span className="text-xs font-normal text-muted ml-1">/ {proof.totalDiscovered}</span>
+              {Number(proof.genuineEndpointsCount || proof.genuineApisCount || 0).toLocaleString('en-IN')}
+              <span className="text-xs font-normal text-muted ml-1">/ {Number(proof.totalDiscovered || 0).toLocaleString('en-IN')}</span>
             </div>
             <div className="text-[10px] text-muted mt-0.5">
               100% Callable REST & RPC
@@ -227,7 +227,7 @@ export default function CrawlerAccuracyProofModal({ isOpen, onClose, analysisDat
               <span>Discovered Backend APIs</span>
             </div>
             <div className="text-xl sm:text-2xl font-extrabold text-foreground font-mono mt-1">
-              {proof.apisCount}
+              {Number(proof.apisCount || 0).toLocaleString('en-IN')}
               <span className="text-xs font-normal text-muted ml-1">APIs</span>
             </div>
             <div className="text-[10px] text-muted mt-0.5">

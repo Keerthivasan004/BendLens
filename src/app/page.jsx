@@ -21,6 +21,7 @@ import ApiFlowModal from '@/components/ApiFlowModal';
 import LegalDocumentsModal from '@/components/LegalDocumentsModal';
 import CrawlerAccuracyProofModal from '@/components/CrawlerAccuracyProofModal';
 import { getApiEndpointsBreakdown } from '@/lib/apiBreakdownHelper';
+import { getSubdomainsInventory, formatExactCount } from '@/lib/subdomainsHelper';
 import { saveAnalysisData } from '@/lib/storageHelper';
 
 export default function LandingPage() {
@@ -1276,11 +1277,11 @@ CREATE TABLE audit_logs (
                             </span>
                           </div>
                           <div className="text-xl font-bold font-mono text-cyan-700 dark:text-cyan-400">
-                            {analysisResult.crawlerTelemetry.normalCrawlCount ?? analysisResult.code?.endpoints?.filter(e => !e.isLazyLoaded).length ?? 0}
+                            {formatExactCount(analysisResult.crawlerTelemetry.normalCrawlCount ?? analysisResult.code?.endpoints?.filter(e => !e.isLazyLoaded).length ?? 0)}
                             <span className="text-xs font-sans font-normal text-muted ml-1">Endpoints</span>
                           </div>
                           <div className="text-[10px] text-muted font-sans mt-0.5">
-                            Entry Bundles ({analysisResult.crawlerTelemetry.normalChunksCount || analysisResult.crawlerTelemetry.crawlDepth?.normal?.chunksCount || 1} chunk)
+                            Entry Bundles ({formatExactCount(analysisResult.crawlerTelemetry.normalChunksCount || analysisResult.crawlerTelemetry.crawlDepth?.normal?.chunksCount || 1)} chunk)
                           </div>
                         </div>
 
@@ -1296,7 +1297,7 @@ CREATE TABLE audit_logs (
                             </span>
                           </div>
                           <div className="text-xl font-bold font-mono text-purple-700 dark:text-purple-400">
-                            +{analysisResult.crawlerTelemetry.lazyLoadedEndpointsCount ?? 0}
+                            +{formatExactCount(analysisResult.crawlerTelemetry.lazyLoadedEndpointsCount ?? 0)}
                             <span className="text-xs font-sans font-normal text-muted ml-1">Endpoints</span>
                           </div>
                           <div className="text-[10px] text-muted font-sans mt-0.5">
@@ -1316,11 +1317,11 @@ CREATE TABLE audit_logs (
                             </span>
                           </div>
                           <div className="text-xl font-bold font-mono text-emerald-700 dark:text-emerald-400">
-                            {analysisResult.crawlerTelemetry.deepCrawlCount ?? analysisResult.code?.endpoints?.length ?? 0}
+                            {formatExactCount(analysisResult.crawlerTelemetry.deepCrawlCount ?? analysisResult.code?.endpoints?.length ?? 0)}
                             <span className="text-xs font-sans font-normal text-muted ml-1">Endpoints</span>
                           </div>
                           <div className="text-[10px] text-muted font-sans mt-0.5">
-                            All {analysisResult.crawlerTelemetry.chunksCrawledCount || 1} Chunks & Routes
+                            All {formatExactCount(analysisResult.crawlerTelemetry.chunksCrawledCount || 1)} Chunks & Routes
                           </div>
                         </div>
                       </div>
@@ -1330,15 +1331,15 @@ CREATE TABLE audit_logs (
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-muted">Crawl Composition:</span>
                           <span className="px-2 py-0.5 rounded bg-cyan-50 text-cyan-800 border-cyan-200 dark:bg-cyan-950/40 dark:text-cyan-400 dark:border-cyan-500/20 font-bold">
-                            Normal: {analysisResult.crawlerTelemetry.normalCrawlCount ?? 0}
+                            Normal: {formatExactCount(analysisResult.crawlerTelemetry.normalCrawlCount ?? 0)}
                           </span>
                           <span className="text-muted">+</span>
                           <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-800 border-purple-200 dark:bg-purple-950/40 dark:text-purple-400 dark:border-purple-500/20 font-bold">
-                            Lazy: {analysisResult.crawlerTelemetry.lazyLoadedEndpointsCount ?? 0}
+                            Lazy: {formatExactCount(analysisResult.crawlerTelemetry.lazyLoadedEndpointsCount ?? 0)}
                           </span>
                           <span className="text-muted">=</span>
                           <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-500/20 font-bold">
-                            Deep: {analysisResult.crawlerTelemetry.deepCrawlCount ?? (analysisResult.code?.endpoints?.length || 0)} Endpoints
+                            Deep: {formatExactCount(analysisResult.crawlerTelemetry.deepCrawlCount ?? (analysisResult.code?.endpoints?.length || 0))} Endpoints
                           </span>
                         </div>
                         <div className="flex items-center gap-3 text-muted text-[10px]">
@@ -1641,73 +1642,17 @@ CREATE TABLE audit_logs (
 
                             {/* Digital Perimeter: Main Domain & All Discovered Subdomains */}
                             {(() => {
-                              const landingSubdomainsList = (() => {
-                                const primaryCandidate = (() => {
-                                  const candidates = [analysisResult.projectPath, analysisResult.projectName, analysisResult.targetUrl, analysisResult.crawlerTelemetry?.targetUrl];
-                                  for (const c of candidates) {
-                                    if (c && typeof c === 'string') {
-                                      try {
-                                        const h = new URL(c.startsWith('http') ? c : `https://${c}`).hostname.toLowerCase().replace(/^www\./, '');
-                                        if (h) return h;
-                                      } catch { }
-                                    }
-                                  }
-                                  return null;
-                                })();
+                              const subInv = getSubdomainsInventory(analysisResult);
+                              const landingSubdomainsList = subInv.allSubdomains;
+                              const landingMainDomain = subInv.apexDomain || 'Origin Gateway';
+                              const totalSubs = subInv.counts.total;
 
-                                const targetApex = primaryCandidate ? (function () {
-                                  const parts = primaryCandidate.split('.');
-                                  if (parts.length <= 2) return primaryCandidate;
-                                  const secondLevelTlds = ['co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'co.in', 'net.in', 'org.in', 'gen.in', 'gov.in', 'com.au', 'net.au', 'org.au'];
-                                  const lastTwo = parts.slice(-2).join('.');
-                                  return secondLevelTlds.includes(lastTwo) ? parts.slice(-3).join('.') : parts.slice(-2).join('.');
-                                })() : null;
+                              if (totalSubs === 0) return null;
 
-                                const set = new Set();
-                                const add = (s) => {
-                                  if (!s || typeof s !== 'string') return;
-                                  let clean = s.toLowerCase().trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
-                                  if (clean.startsWith('www.')) clean = clean.slice(4);
-                                  if (!clean) return;
-                                  if (targetApex && clean !== targetApex && !clean.endsWith('.' + targetApex)) return;
-                                  set.add(clean);
-                                };
-
-                                if (Array.isArray(analysisResult.subdomains)) analysisResult.subdomains.forEach(add);
-                                if (Array.isArray(analysisResult.crawlerTelemetry?.subdomains)) analysisResult.crawlerTelemetry.subdomains.forEach(add);
-                                if (Array.isArray(ts?.backend?.subdomains)) ts.backend.subdomains.forEach(add);
-                                if (Array.isArray(analysisResult.openApiSpec?.['x-subdomains'])) analysisResult.openApiSpec['x-subdomains'].forEach(add);
-                                if (Array.isArray(analysisResult.openApiSpec?.servers)) analysisResult.openApiSpec.servers.forEach(srv => srv?.url && add(srv.url));
-                                if (Array.isArray(analysisResult.crawlerTelemetry?.backendDomains)) analysisResult.crawlerTelemetry.backendDomains.forEach(add);
-                                if (Array.isArray(ts?.backend?.discoveredGateways)) ts.backend.discoveredGateways.forEach(add);
-                                if (Array.isArray(analysisResult.infra?.subdomains)) analysisResult.infra.subdomains.forEach(add);
-                                if (Array.isArray(analysisResult.code?.endpoints)) analysisResult.code.endpoints.forEach(e => e.subdomain && add(e.subdomain));
-
-                                if (primaryCandidate) add(primaryCandidate);
-
-                                const list = Array.from(set);
-                                if (primaryCandidate && list.includes(primaryCandidate)) {
-                                  return [primaryCandidate, ...list.filter(s => s !== primaryCandidate).sort()];
-                                }
-                                return list.sort();
-                              })();
-
-                              const landingMainDomain = landingSubdomainsList[0] || (function () {
-                                try {
-                                  const raw = analysisResult.targetUrl || analysisResult.projectPath || analysisResult.projectName || '';
-                                  return new URL(raw.startsWith('http') ? raw : `https://${raw}`).hostname.toLowerCase().replace(/^www\./, '');
-                                } catch {
-                                  return analysisResult.projectName || 'Origin Gateway';
-                                }
-                              })();
-
-                              if (landingSubdomainsList.length === 0) return null;
-
-                              const statusMap = analysisResult.subdomainStatusMap || analysisResult.crawlerTelemetry?.subdomainStatusMap || {};
-                              const liveSet = new Set(analysisResult.liveSubdomains || analysisResult.crawlerTelemetry?.liveSubdomains || []);
-
-                              const liveCount = landingSubdomainsList.filter(s => liveSet.has(s) || statusMap[s] === 'live' || s === landingMainDomain).length;
-                              const historicalCount = Math.max(0, landingSubdomainsList.length - liveCount);
+                              const statusMap = subInv.statusMap;
+                              const liveSet = new Set(subInv.liveSubdomains);
+                              const liveCount = subInv.counts.live;
+                              const historicalCount = subInv.counts.historical;
 
                               const filteredList = landingSubdomainsList.filter(s => {
                                 const isLive = liveSet.has(s) || statusMap[s] === 'live' || s === landingMainDomain;
@@ -1726,11 +1671,11 @@ CREATE TABLE audit_logs (
                                       <div>
                                         <span className="text-xs font-bold text-foreground">Digital Perimeter & Discovered Subdomains</span>
                                         <span className="text-[10px] font-mono ml-2 px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-500/10 text-indigo-700 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-500/20 font-bold">
-                                          {landingSubdomainsList.length} {landingSubdomainsList.length === 1 ? 'Domain' : 'Total'}
+                                          {formatExactCount(totalSubs)} {totalSubs === 1 ? 'Domain' : 'Total'}
                                         </span>
                                         {liveCount > 0 && historicalCount > 0 && (
                                           <span className="text-[10px] font-mono ml-2 text-muted hidden sm:inline">
-                                            (<strong className="text-emerald-700 dark:text-emerald-400 font-bold">{liveCount} Live</strong> · <strong className="text-amber-700 dark:text-amber-400 font-semibold">{historicalCount} Historical</strong>)
+                                            (<strong className="text-emerald-700 dark:text-emerald-400 font-bold">{formatExactCount(liveCount)} Live</strong> · <strong className="text-amber-700 dark:text-amber-400 font-semibold">{formatExactCount(historicalCount)} Historical</strong>)
                                           </span>
                                         )}
                                       </div>
@@ -1762,7 +1707,7 @@ CREATE TABLE audit_logs (
                                           : 'bg-surface hover:bg-surface-subtle text-muted hover:text-foreground border-border'
                                           }`}
                                       >
-                                        All ({landingSubdomainsList.length})
+                                        All ({formatExactCount(totalSubs)})
                                       </button>
                                       <button
                                         type="button"
@@ -1773,7 +1718,7 @@ CREATE TABLE audit_logs (
                                           }`}
                                       >
                                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                                        Live Active ({liveCount})
+                                        Live Active ({formatExactCount(liveCount)})
                                       </button>
                                       <button
                                         type="button"
@@ -1784,7 +1729,7 @@ CREATE TABLE audit_logs (
                                           }`}
                                       >
                                         <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                                        Historical / Archive ({historicalCount})
+                                        Historical / Archive ({formatExactCount(historicalCount)})
                                       </button>
                                     </div>
                                   )}
@@ -2128,7 +2073,7 @@ CREATE TABLE audit_logs (
                                 <span>Discovered Endpoints</span>
                               </span>
                               <span className="font-bold text-foreground text-xs font-mono">
-                                {landingFilteredEndpoints.length} of {landingEndpointsList.length} Routes
+                                {formatExactCount(landingFilteredEndpoints.length)} of {formatExactCount(landingEndpointsList.length)} Routes
                               </span>
                               <button
                                 type="button"
@@ -2137,7 +2082,7 @@ CREATE TABLE audit_logs (
                                 title="Inspect which API has how many endpoints and all endpoint names"
                               >
                                 <Layers className="h-3 w-3" />
-                                <span>API Breakdown ({landingBreakdown.totalApisCount} APIs)</span>
+                                <span>API Breakdown ({formatExactCount(landingBreakdown.totalApisCount)} APIs)</span>
                               </button>
 
                               <button
