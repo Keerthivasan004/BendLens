@@ -252,7 +252,7 @@ function sanitizeLegalMarkdown(content, cleanHost = '', targetUrl = '', docUrl =
   text = text.replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, '');
   text = text.replace(/!\[[^\]]*Onetrust[^\]]*\]\([^)]+\)/gi, '');
   text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, '');
-  text = text.replace(/\[([^\]]+)\]\(javascript:(?:[^()]+|\([^()]*\))*\)/gi, '$1');
+  text = text.replace(/\[([^\]]+)\]\(javascript:(?:\([^()\n]{0,40}\)|[^()\n]){0,120}\)/gi, '$1');
   text = text.replace(/\[\s*\]\([^)]*\)/g, '');
   text = text.replace(/^[ \t]*[-*•]?[ \t]*\[?\b(?:Confirm My Choices|Reject All|Allow All|Accept All Cookies|Save Preferences|Switch Label label)\b\]?[ \t]*$/gim, '');
   text = text.replace(/\[\s*Powered\s*by\s*Onetrust\s*\]\([^)]+\)/gi, '');
@@ -651,12 +651,76 @@ export default function LegalDocumentsModal({
       liveDocs?.discoveredPrivacyUrl || legalDocuments?.discoveredPrivacyUrl,
       liveDocs?.privacyPolicy?.discoveredUrl || legalDocuments?.privacyPolicy?.discoveredUrl,
       ...knownPolicies.filter(p => p?.docType === 'privacy' && p?.url).map(p => p.url)
-    ];
+    ].filter(Boolean);
     const discoveredTermsCandidates = [
       liveDocs?.discoveredTermsUrl || legalDocuments?.discoveredTermsUrl,
       liveDocs?.termsOfService?.discoveredUrl || legalDocuments?.termsOfService?.discoveredUrl,
       ...knownPolicies.filter(p => p?.docType === 'terms' && p?.url && !/loyalty|career|candidate/i.test(p.url)).map(p => p.url)
-    ];
+    ].filter(Boolean);
+
+    // Universal homepage link discovery via CORS relay if server API missed or timed out before discovering localized paths
+    if ((needPrivacy && discoveredPrivacyCandidates.length === 0) || (needTerms && discoveredTermsCandidates.length === 0)) {
+      try {
+        const homeCtrl = new AbortController();
+        const homeTimer = setTimeout(() => homeCtrl.abort(), 5500);
+        const homeRes = await fetch(`https://r.jina.ai/${origins[0]}`, {
+          headers: { 'Accept': 'text/plain, text/markdown' },
+          signal: homeCtrl.signal
+        });
+        clearTimeout(homeTimer);
+        if (homeRes.ok) {
+          const homeText = await homeRes.text();
+          const finalHomeMatch = homeText.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
+          const homeBase = finalHomeMatch?.[1]?.trim() || origins[0];
+          const targetHostApex = origins[0].replace(/^https?:\/\/(?:www\.)?/i, '').split('/')[0].toLowerCase();
+          const extraPrivacy = [];
+          const extraTerms = [];
+          const addHomeCandidate = (rawUrl, rawLabel) => {
+            try {
+              const abs = new URL(rawUrl, homeBase).href;
+              const uo = new URL(abs);
+              const uHost = uo.hostname.toLowerCase();
+              if (!uHost.endsWith(targetHostApex)) return;
+              const combined = `${rawLabel} ${uo.pathname}`.toLowerCase();
+              if (needPrivacy && /(?:privacy|data-protection|datenschutz|confidentialit)/i.test(combined) && !/cookie-?settings|privacy-?prefs/i.test(combined)) {
+                extraPrivacy.push(abs);
+              }
+              if (needTerms && /(?:terms-of-use|terms-of-service|terms-and-conditions|terms|user-agreement|conditions-of-carriage|disclaimer)/i.test(combined) && !/loyalty|career|candidate/i.test(combined)) {
+                extraTerms.push(abs);
+              }
+            } catch { }
+          };
+          const mdRx = /\[([^\]]+)\]\((https?:\/\/[^)\s]+|\/[^)\s]+)\)/gi;
+          let m;
+          while ((m = mdRx.exec(homeText)) !== null) {
+            addHomeCandidate(m[2], m[1]);
+          }
+          const hrefRx = /<a\b[^>]*?\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+          while ((m = hrefRx.exec(homeText)) !== null) {
+            addHomeCandidate(m[1], m[2].replace(/<[^>]+>/g, ' '));
+          }
+          const rankBrowserUrl = (u, kind) => {
+            const l = u.toLowerCase();
+            let s = 0;
+            if (kind === 'privacy') {
+              if (l.includes('privacy-policy') || l.includes('privacy_policy')) s += 50;
+              else if (l.endsWith('/privacy') || l.endsWith('/privacy/')) s += 40;
+            } else {
+              if (l.includes('terms-of-use') || l.includes('terms-of-service')) s += 60;
+              else if (l.includes('terms-and-conditions') || l.includes('terms-conditions')) s += 55;
+              else if (l.includes('conditions-of-carriage')) s += 20;
+              else if (l.includes('disclaimer')) s += 10;
+            }
+            if (l.includes('/en-us/') || l.includes('/en-in/') || l.includes('/en/')) s += 10;
+            return s;
+          };
+          extraPrivacy.sort((a, b) => rankBrowserUrl(b, 'privacy') - rankBrowserUrl(a, 'privacy'));
+          extraTerms.sort((a, b) => rankBrowserUrl(b, 'terms') - rankBrowserUrl(a, 'terms'));
+          discoveredPrivacyCandidates.push(...extraPrivacy);
+          discoveredTermsCandidates.push(...extraTerms);
+        }
+      } catch { }
+    }
 
     const [pDoc, tDoc] = await Promise.all([
       needPrivacy ? probeDoc(discoveredPrivacyCandidates, [
@@ -698,7 +762,7 @@ export default function LegalDocumentsModal({
     let serverErrMsg = null;
     try {
       const apiCtrl = new AbortController();
-      const apiTimer = setTimeout(() => apiCtrl.abort(), 24000);
+      const apiTimer = setTimeout(() => apiCtrl.abort(), 30000);
       const res = await fetch(`/api/legal?url=${encodeURIComponent(effectiveUrl)}`, { signal: apiCtrl.signal });
       clearTimeout(apiTimer);
       if (!res.ok) {

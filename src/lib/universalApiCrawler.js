@@ -7574,18 +7574,23 @@ class UniversalApiCrawler {
     const trimmed = text.trim();
     if (!trimmed) return false;
     // An HTML document is not a raw CSS stylesheet
-    if (/<(?:!doctype\s+html|html|body|main|article|section)\b/i.test(trimmed)) {
+    if (/<(?:!doctype\s+html|html|body|main|article|section)\b/i.test(trimmed.slice(0, 4096))) {
       return false;
     }
+    // Bound inspection to the leading 16KB to avoid catastrophic scanning on massive prose/markdown documents
+    const sample = trimmed.length > 16384 ? trimmed.slice(0, 16384) : trimmed;
     // Direct CSS comment header (e.g. /* @package ... */ or /*! normalize.css */)
-    if (/^\/\*[\s\S]*?\*\//.test(trimmed) && (trimmed.includes('{') || trimmed.includes('@package') || trimmed.includes('@import') || trimmed.includes(':'))) {
+    if (/^\/\*[\s\S]{0,4000}?\*\//.test(sample) && (sample.includes('{') || sample.includes('@package') || sample.includes('@import') || sample.includes(':'))) {
       return true;
     }
-    // High frequency of CSS rules / property declarations
-    const cssPropCount = (trimmed.match(/\b(?:margin|padding|background|color|display|position|font-family|font-size|z-index|box-shadow|border-radius)\s*:\s*[^;]+;/gi) || []).length;
-    const ruleCount = (trimmed.match(/[.#a-zA-Z0-9_\-\s,>+~:]+\s*\{[\s\S]*?\}/g) || []).length;
-    if (cssPropCount >= 4 || (ruleCount >= 2 && cssPropCount >= 2)) return true;
-    if (/^[.#@][a-zA-Z0-9_\-]+\s*\{/.test(trimmed)) return true;
+    // High frequency of CSS rules / property declarations (linear bounded matching; zero nested quantifier backtracking)
+    const cssPropCount = (sample.match(/\b(?:margin|padding|background|color|display|position|font-family|font-size|z-index|box-shadow|border-radius)\s*:\s*[^;\n]{1,120};/gi) || []).length;
+    if (cssPropCount >= 4) return true;
+    if (/^[.#@][a-zA-Z0-9_\-]+\s*\{/.test(sample)) return true;
+    if (cssPropCount >= 2) {
+      const ruleCount = (sample.match(/(?:^|[;\n}])[^\S\r\n]*[.#@a-zA-Z][^{};\n]{0,120}\{[^}]{1,2000}\}/g) || []).length;
+      if (ruleCount >= 2) return true;
+    }
     return false;
   }
 
@@ -7596,11 +7601,11 @@ class UniversalApiCrawler {
     if (!text || typeof text !== 'string') return '';
     let cleaned = text;
 
-    // 1. Strip markdown cookie preference blocks and OneTrust consent center dialogs
+    // 1. Strip markdown cookie preference blocks and OneTrust consent center dialogs (bounded range to avoid full-doc scans)
     cleaned = cleaned
-      .replace(/##\s*Cookie\s*Preferences[\s\S]*?(?:Confirm My Choices|Reject All|Allow All|Powered by Onetrust|Powered by Cookiebot)/gi, '')
-      .replace(/###\s*Cookie\s*List[\s\S]*?(?:Confirm My Choices|Reject All|Allow All|Powered by Onetrust)/gi, '')
-      .replace(/\bOpt-Out Request Honored[\s\S]*?(?:Confirm My Choices|Reject All|Allow All)/gi, '')
+      .replace(/##\s*Cookie\s*Preferences[\s\S]{0,12000}?(?:Confirm My Choices|Reject All|Allow All|Powered by Onetrust|Powered by Cookiebot)/gi, '')
+      .replace(/###\s*Cookie\s*List[\s\S]{0,12000}?(?:Confirm My Choices|Reject All|Allow All|Powered by Onetrust)/gi, '')
+      .replace(/\bOpt-Out Request Honored[\s\S]{0,12000}?(?:Confirm My Choices|Reject All|Allow All)/gi, '')
       .replace(/\[\s*View\s*Privacy\s*Policy\s*\]\([^)]+\)/gi, '')
       .replace(/\[\s*Powered\s*by\s*Onetrust\s*\]\([^)]+\)/gi, '')
       .replace(/!\[[^\]]*Onetrust[^\]]*\]\([^)]+\)/gi, '')
@@ -7966,7 +7971,7 @@ class UniversalApiCrawler {
     } else if (isMarkdownContent) {
       const titleHeader = html.match(/^Title:\s*([^\r\n]+)/m);
       if (titleHeader && titleHeader[1]) {
-        title = titleHeader[1].replace(/\s*[|\-–—]\s*(?:Home|Official|Website|Page).*$/i, '').trim();
+        title = this.decodeHtmlEntities(titleHeader[1]).replace(/\s*[|\-–—]\s*(?:Home|Official|Website|Page).*$/i, '').replace(/\s+/g, ' ').trim();
       }
 
       const urlHeader = html.match(/^(?:Final URL|URL Source):\s*([^\r\n]+)/m);
@@ -8009,8 +8014,8 @@ class UniversalApiCrawler {
         title = 'Amazon.com Privacy Notice';
       }
 
-      // Strip javascript links with nested parentheses: [label](javascript:void(0)) -> label
-      body = body.replace(/\[([^\]]+)\]\(javascript:(?:[^()]+|\([^()]*\))*\)/gi, '$1');
+      // Strip javascript links with bounded parentheses: [label](javascript:void(0)) -> label
+      body = body.replace(/\[([^\]]+)\]\(javascript:(?:\([^()\n]{0,40}\)|[^()\n]){0,120}\)/gi, '$1');
       body = body.replace(/\[\s*\]\([^)]*\)/g, '');
       body = this.stripCookieConsentContent(body);
 
@@ -8171,8 +8176,8 @@ class UniversalApiCrawler {
 
     // Strip orphaned CSS rule blocks, selectors, or comments that leaked through
     text = text
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .replace(/\{[^{}]*(?:margin|padding|background|color|display|position|font-family|font-size|z-index|box-shadow)[^{}]*\}/gi, '');
+      .replace(/\/\*[\s\S]{0,4000}?\*\//g, '')
+      .replace(/\{[^{}]{0,1500}(?:margin|padding|background|color|display|position|font-family|font-size|z-index|box-shadow)[^{}]{0,1500}\}/gi, '');
 
     // Normalize horizontal whitespace per line while preserving authentic line breaks and paragraph spacing
     text = text
@@ -8378,7 +8383,8 @@ class UniversalApiCrawler {
     discoveredScriptUrls = new Set(),
     scriptContents = new Map(),
     allowStatutoryFallback = true,
-    skipHomeRelay = false
+    skipHomeRelay = false,
+    directOriginTimedOut = false
   }) {
     const discoveredPrivacyUrls = new Set();
     const discoveredTermsUrls = new Set();
@@ -9501,7 +9507,7 @@ class UniversalApiCrawler {
             return null;
           }
           const hasUnblockerReady = this.hasConfiguredUnblocker() && (unblockerBlockedByHost.get(uHost) || 0) < 2 && (isExplicitUrl(u) || unblockerAttemptsCount < 8);
-          if (!isExplicitUrl(u) && !hasUnblockerReady && (jinaBlockedByHost.get(uHost) || 0) >= 2 && (altRelayBlockedByHost.get(uHost) || 0) >= 2 && (wafDirectBlockedByHost.get(uHost) || 0) >= 2) {
+          if (!isExplicitUrl(u) && !hasUnblockerReady && (jinaBlockedByHost.get(uHost) || 0) >= 2 && (altRelayBlockedByHost.get(uHost) || 0) >= 4 && (wafDirectBlockedByHost.get(uHost) || 0) >= 2) {
             return null;
           }
           // If this host already served identical SPA root shells on 3+ speculative paths, skip further speculative probes so SPA JS extractor runs immediately
@@ -9524,8 +9530,11 @@ class UniversalApiCrawler {
             return null;
           }
 
+          const directTimeoutMs = (directOriginTimedOut || (wafTimeoutFailsByHost.get(uHost) || 0) >= 1)
+            ? (isExplicitUrl(u) ? 2400 : 1800)
+            : (isExplicitUrl(u) ? (skipHomeRelay ? 3500 : 6500) : 4000);
           let r = await this.safeFetch(u, {
-            timeout: isExplicitUrl(u) ? 6500 : 4000,
+            timeout: directTimeoutMs,
             customHeaders
           });
           // Fast clean-header retry when Akamai/CDN returns synthetic 201/403 Access Denied due to Sec-Ch-Ua / Accept-Language
@@ -9846,12 +9855,19 @@ class UniversalApiCrawler {
           if (isSpaEmptyShell && uHost) {
             spaShellHitsByHost.set(uHost, (spaShellHitsByHost.get(uHost) || 0) + 1);
           }
-          // Trigger Jina headless relay on blocked WAF responses OR explicit links that returned unhydrated CSR/Next.js shells
+          // Trigger gateway relay on blocked WAF responses, datacenter IP timeout tarpits, or explicit links returning CSR/Next.js shells
+          const isTimeoutChallenge = Boolean(
+            r && r.status === 0 && /timed out/i.test(r.statusText || '') &&
+            (skipHomeRelay || sawFirewallBlock || (html && html.length > 300))
+          );
           const isActivelyChallenged = Boolean(
-            r && r.status > 0 && (
-              (isExplicitUrl(u) && r.status === 200) ||
-              [202, 403, 429, 503].includes(r.status) ||
-              (r.status === 200 && this.isFirewallBlocked(r))
+            r && (
+              (r.status > 0 && (
+                (isExplicitUrl(u) && r.status === 200) ||
+                [202, 403, 429, 503].includes(r.status) ||
+                (r.status === 200 && this.isFirewallBlocked(r))
+              )) ||
+              isTimeoutChallenge
             )
           );
 
@@ -9928,8 +9944,8 @@ class UniversalApiCrawler {
                   }
 
                   // Secondary reader relay (markdown.new) when primary relay is blocked (403/Access Denied), rate-limited (429), or timed out
-                  // Never triggered on confirmed 404 responses or when host already failed markdown.new >= 2 times.
-                  const altHostBlocked = (altRelayBlockedByHost.get(uHost) || 0) >= 2;
+                  // Never triggered on confirmed 404 responses or when host already hit genuine WAF blocks on markdown.new >= 4 times.
+                  const altHostBlocked = (altRelayBlockedByHost.get(uHost) || 0) >= 4;
                   if (isRelayBlocked && !relayConfirmed404 && (!altRelayRateLimited || isExplicitUrl(u)) && (!altHostBlocked || isExplicitUrl(u))) {
                     const altRes = await this.fetchViaAlternateRelay(
                       u,
@@ -9938,7 +9954,7 @@ class UniversalApiCrawler {
                     if (altRes.status === 429) {
                       altRelayRateLimited = true;
                     }
-                    if (!altRes.ok && uHost && (altRes.status >= 500 || altRes.status === 403 || altRes.status === 0 || altRes.blocked)) {
+                    if (!altRes.ok && uHost && (altRes.blocked || altRes.status === 403)) {
                       altRelayBlockedByHost.set(uHost, (altRelayBlockedByHost.get(uHost) || 0) + 1);
                     }
                     if (altRes.ok && altRes.text && altRes.text.length >= 500) {
@@ -9989,8 +10005,11 @@ class UniversalApiCrawler {
                   if (!isRelayBlocked) {
                     const meta = this.extractLegalMetadata(relayRes.text, defaultTitle, u);
                     if (meta && meta.wordCount >= 80 && !this.isCssContent(meta.content)) {
-                      const finalRelayUrlMatch = relayRes.text.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
-                      const resolvedRelayUrl = (finalRelayUrlMatch && finalRelayUrlMatch[1]) ? finalRelayUrlMatch[1].trim() : (relayRes.finalUrl || meta.url || u);
+                      const finalRelayUrlMatch = relayRes.text.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im) || relayRes.text.match(/^URL Source:\s*(https?:\/\/[^\s\r\n]+)/im);
+                      const matchedRelayUrl = finalRelayUrlMatch && finalRelayUrlMatch[1] ? finalRelayUrlMatch[1].trim() : null;
+                      const safeDirectFinal = (relayRes.finalUrl && !/^https?:\/\/(?:r\.jina\.ai|markdown\.new)\//i.test(relayRes.finalUrl)) ? relayRes.finalUrl : null;
+                      const safeMetaUrl = (meta.url && !/^https?:\/\/(?:r\.jina\.ai|markdown\.new)\//i.test(meta.url)) ? meta.url : null;
+                      const resolvedRelayUrl = matchedRelayUrl || safeDirectFinal || safeMetaUrl || u;
                       meta.isFirewallResilient = false;
                       meta.firewallStatus = `Authentic Origin Live Page (via ${relayProvider === 'markdown.new' ? 'Secondary' : (relayProvider === 'r.jina.ai' ? 'Gateway' : 'Configured')} Relay)`;
                       meta.source = relayProvider === 'r.jina.ai' || relayProvider === 'markdown.new' ? 'gateway_relay_live' : 'configured_unblocker_live';
@@ -11413,11 +11432,21 @@ For legal notices, service questions, or administrative clarifications regarding
           const jinaRes = jinaSettled.status === 'fulfilled' ? jinaSettled.value : null;
           const jLower = (jinaRes?.text || '').toLowerCase();
           if (jinaRes?.ok && jinaRes.text && jinaRes.text.length > 200 && !this.isFirewallBlocked(jinaRes) && !jLower.includes('<title>just a moment...</title>') && !jLower.includes('target url returned error 403')) {
+            const jFinalMatch = jinaRes.text.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
+            let resolvedHomeUrl = urlStr;
+            if (jFinalMatch && jFinalMatch[1]) {
+              try {
+                const jHost = new URL(jFinalMatch[1].trim()).hostname;
+                if (this.getApexDomain(jHost) === this.getApexDomain(parsed.hostname)) {
+                  resolvedHomeUrl = jFinalMatch[1].trim();
+                }
+              } catch { }
+            }
             res = {
               ok: true,
               status: 200,
               text: jinaRes.text,
-              finalUrl: urlStr
+              finalUrl: resolvedHomeUrl
             };
           } else if (altSettled.status === 'fulfilled' && altSettled.value?.ok && altSettled.value.text?.length > 300) {
             res = {
@@ -11481,7 +11510,8 @@ For legal notices, service questions, or administrative clarifications regarding
         discoveredSubdomains: options.discoveredSubdomains || new Set(),
         discoveredScriptUrls: options.discoveredScriptUrls || new Set(),
         scriptContents: options.scriptContents || new Map(),
-        skipHomeRelay: triedHomeRelay
+        skipHomeRelay: triedHomeRelay,
+        directOriginTimedOut: directTimedOut
       });
 
       return {
