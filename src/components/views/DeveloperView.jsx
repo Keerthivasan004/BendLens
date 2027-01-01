@@ -737,11 +737,18 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
   }, [rawAnalysisData, data]);
 
   const effectiveLegalDocuments = useMemo(() => {
-    return rawAnalysisData?.legalDocuments ||
-      data?.legalDocuments ||
-      rawAnalysisData?.crawlerTelemetry?.legalDocuments ||
-      data?.crawlerTelemetry?.legalDocuments ||
-      null;
+    const candidates = [
+      rawAnalysisData?.legalDocuments,
+      rawAnalysisData?.crawlerTelemetry?.legalDocuments,
+      data?.crawlerTelemetry?.legalDocuments,
+      data?.legalDocuments
+    ].filter(Boolean);
+    if (candidates.length === 0) return null;
+    const withContent = candidates.find(ld =>
+      (ld.privacyPolicy?.content && ld.privacyPolicy.content.length > 50) ||
+      (ld.termsOfService?.content && ld.termsOfService.content.length > 50)
+    );
+    return withContent || candidates[0];
   }, [rawAnalysisData, data]);
 
   const effectiveAnalysisData = useMemo(() => {

@@ -12,7 +12,9 @@ import {
   safeHttpsUrl,
   sanitizeLegalMarkdown,
   mergeLegalDocuments,
-  hydrateLegalDocumentsClient
+  hydrateLegalDocumentsClient,
+  getPrivacyDocCandidate,
+  getTermsDocCandidate
 } from '@/lib/legalClientHelper';
 
 const BENDLENS_PRIVACY_POLICY = {
@@ -369,7 +371,7 @@ export default function LegalDocumentsModal({
       const { legalDocuments: hydrated, error: errMsg } = await hydrateLegalDocumentsClient(
         effectiveUrl,
         baseDocs,
-        { force, serverTimeoutMs: 28000, browserTimeoutMs: 11000 }
+        { force, serverTimeoutMs: 32000, browserTimeoutMs: 15000 }
       );
       if (hydrated) {
         const merged = mergeLegalDocuments(baseDocs, hydrated, force);
@@ -398,8 +400,12 @@ export default function LegalDocumentsModal({
   };
 
   const privacyDoc = useMemo(() => {
-    let candidate = liveDocs?.privacyPolicy || liveDocs?.privacy || liveDocs?.privacy_policy ||
-      legalDocuments?.privacyPolicy || legalDocuments?.privacy || legalDocuments?.privacy_policy;
+    const liveCand = getPrivacyDocCandidate(liveDocs);
+    const propCand = getPrivacyDocCandidate(legalDocuments);
+    const candidate = (liveCand?.content?.trim()?.length > 50 ? liveCand : null) ||
+      (propCand?.content?.trim()?.length > 50 ? propCand : null) ||
+      liveCand ||
+      propCand;
     if (candidate && candidate.content && typeof candidate.content === 'string' && candidate.content.trim().length > 50) {
       return candidate;
     }
@@ -410,8 +416,12 @@ export default function LegalDocumentsModal({
   }, [cleanHost, isBendLensTarget, liveDocs, legalDocuments, targetUrl, normalizedTargetUrl]);
 
   const termsDoc = useMemo(() => {
-    let candidate = liveDocs?.termsOfService || liveDocs?.termsOfUse || liveDocs?.terms || liveDocs?.termsAndConditions || liveDocs?.terms_of_service ||
-      legalDocuments?.termsOfService || legalDocuments?.termsOfUse || legalDocuments?.terms || legalDocuments?.termsAndConditions || legalDocuments?.terms_of_service;
+    const liveCand = getTermsDocCandidate(liveDocs);
+    const propCand = getTermsDocCandidate(legalDocuments);
+    const candidate = (liveCand?.content?.trim()?.length > 50 ? liveCand : null) ||
+      (propCand?.content?.trim()?.length > 50 ? propCand : null) ||
+      liveCand ||
+      propCand;
     if (candidate && candidate.content && typeof candidate.content === 'string' && candidate.content.trim().length > 50) {
       return candidate;
     }
@@ -505,7 +515,20 @@ export default function LegalDocumentsModal({
   const resolveOfficialDocUrl = (doc, docType) => {
     if (!doc && docType !== 'privacy' && docType !== 'terms') return null;
     const type = docType === 'terms' ? 'terms' : (docType === 'policies' ? 'policies' : 'privacy');
+    const isRootHomeUrl = (u) => {
+      try {
+        const p = new URL(u).pathname.replace(/\/+$/, '');
+        return p === '';
+      } catch {
+        return false;
+      }
+    };
+    const isStatutory = doc?.source === 'statutory_compliance_engine';
     const candidates = [];
+    // When we have a verified live document URL, ALWAYS prefer its exact extracted URL first
+    if (doc?.url && !isStatutory && !isPlaceholderHashUrl(doc.url)) {
+      candidates.push(doc.url);
+    }
     if (doc?.discoveredUrl) candidates.push(doc.discoveredUrl);
     if (type === 'privacy') {
       if (liveDocs?.discoveredPrivacyUrl) candidates.push(liveDocs.discoveredPrivacyUrl);
@@ -518,9 +541,7 @@ export default function LegalDocumentsModal({
       const fromPolicies = policiesList.find(p => p?.docType === 'terms' && p?.url && !/loyalty|career|candidate/i.test(p.url));
       if (fromPolicies?.url) candidates.push(fromPolicies.url);
     }
-    if (doc?.url && doc.source !== 'statutory_compliance_engine') {
-      candidates.push(doc.url);
-    } else if (doc?.url && !isPlaceholderHashUrl(doc.url)) {
+    if (doc?.url && isStatutory && !isPlaceholderHashUrl(doc.url) && !isRootHomeUrl(doc.url)) {
       candidates.push(doc.url);
     }
     for (const c of candidates) {
@@ -593,14 +614,24 @@ export default function LegalDocumentsModal({
 
   // If modal opened with missing, statutory fallback, or CSS-corrupted legal docs, auto-trigger live on-demand fetch
   useEffect(() => {
-    if (!isOpen || isLoading || hasAttemptedFetchRef.current) return;
+    if (!isOpen) {
+      const p = getPrivacyDocCandidate(liveDocs) || getPrivacyDocCandidate(legalDocuments);
+      const t = getTermsDocCandidate(liveDocs) || getTermsDocCandidate(legalDocuments);
+      const hasLiveP = Boolean(p?.content?.length > 80 && p.source !== 'statutory_compliance_engine');
+      const hasLiveT = Boolean(t?.content?.length > 80 && t.source !== 'statutory_compliance_engine');
+      if (!hasLiveP || !hasLiveT) {
+        hasAttemptedFetchRef.current = false;
+      }
+      return;
+    }
+    if (isLoading || hasAttemptedFetchRef.current) return;
 
     const effectiveUrl = normalizedTargetUrl || targetUrl;
     const isValidUrl = effectiveUrl && (effectiveUrl.startsWith('http://') || effectiveUrl.startsWith('https://') || /^[a-zA-Z0-9-]+\.[a-zA-Z]{2,}/.test(effectiveUrl)) && !effectiveUrl.includes(' ');
     if (!isValidUrl || isBendLensTarget) return;
 
-    const pDoc = liveDocs?.privacyPolicy || legalDocuments?.privacyPolicy;
-    const tDoc = liveDocs?.termsOfService || legalDocuments?.termsOfService;
+    const pDoc = getPrivacyDocCandidate(liveDocs) || getPrivacyDocCandidate(legalDocuments);
+    const tDoc = getTermsDocCandidate(liveDocs) || getTermsDocCandidate(legalDocuments);
     const hasLivePrivacy = Boolean(pDoc && pDoc.content && pDoc.content.length > 80 && pDoc.source !== 'statutory_compliance_engine');
     const hasLiveTerms = Boolean(tDoc && tDoc.content && tDoc.content.length > 80 && tDoc.source !== 'statutory_compliance_engine');
 
@@ -1100,6 +1131,8 @@ export default function LegalDocumentsModal({
                           content={selectedPolicyDoc.content}
                           searchQuery={searchQuery}
                           currentDoc={selectedPolicyDoc}
+                          officialUrl={safeHttpsUrl(selectedPolicyDoc.url, normalizedTargetUrl || targetUrl, cleanHost, activeTab)}
+                          redirectUrl={safeHttpsUrl(selectedPolicyDoc.url, normalizedTargetUrl || targetUrl, cleanHost, activeTab)}
                           cleanHost={cleanHost}
                           targetUrl={normalizedTargetUrl || targetUrl}
                           activeTab={activeTab}

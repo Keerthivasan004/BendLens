@@ -89,7 +89,8 @@ export function getCleanHostFromUrl(targetUrl) {
 
 export function safeHttpsUrl(u, targetUrl = '', cleanHost = '', activeTab = 'privacy') {
   if (!u) return null;
-  const s = String(u).trim();
+  let s = String(u).trim().replace(/^https?:\/\/(?:r\.jina\.ai|markdown\.new)\/(?=https?:\/\/)/i, '').replace(/\\+$/, '');
+  s = s.replace(/(\.html?)\/+$/i, '$1');
   if (!s || s === '#' || s.startsWith('#') || s.startsWith('javascript:')) return null;
   if (s.startsWith('mailto:') || s.startsWith('tel:')) return s;
   if (s.includes('bendlens.local')) return activeTab === 'terms' ? '/terms' : '/privacy';
@@ -273,7 +274,7 @@ export function applyLegalDocumentsToAnalysis(analysisData, legalDocuments) {
 
 export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTerms, existingDocs = null, options = {}) {
   const cleanHost = getCleanHostFromUrl(effectiveUrl);
-  const overallBudgetMs = options.timeoutMs || 10000;
+  const overallBudgetMs = options.timeoutMs || 14000;
   const deadlineMs = Date.now() + overallBudgetMs;
 
   const origins = (() => {
@@ -355,9 +356,10 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
       const doc = parser.parseFromString(rawHtml, 'text/html');
       const title = (doc.querySelector('title')?.textContent || fallbackTitle).trim();
       const titleLower = title.toLowerCase();
+      const h1Text = (doc.querySelector('h1')?.textContent || '').trim().toLowerCase();
       const relevant = docType === 'privacy'
-        ? (titleLower.includes('privacy') || titleLower.includes('data protection'))
-        : (titleLower.includes('terms') || titleLower.includes('condition') || titleLower.includes('agreement'));
+        ? (titleLower.includes('privacy') || titleLower.includes('data protection') || h1Text.includes('privacy') || h1Text.includes('data protection'))
+        : (titleLower.includes('terms') || titleLower.includes('condition') || titleLower.includes('agreement') || titleLower.includes('disclaimer') || h1Text.includes('terms') || h1Text.includes('condition') || h1Text.includes('agreement'));
       if (!relevant) return null;
       doc.querySelectorAll('script, style, noscript, svg, iframe, nav, header, footer').forEach((el) => el.remove());
       const root = doc.querySelector('main, article') || doc.body;
@@ -413,42 +415,76 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
   };
 
   const probeUrlDirect = async (docUrl, fallbackTitle, docType) => {
+    const cleanDocUrl = String(docUrl || '').trim().replace(/\\+$/, '').replace(/(\.html?)\/+$/i, '$1');
+    if (!cleanDocUrl) return { status: 'error', doc: null };
+
     let jinaStatus = 'error';
-    const rem = Math.max(1500, deadlineMs - Date.now());
-    try {
+    const tryJinaFetch = async (targetDocUrl) => {
+      const rem = Math.max(1500, deadlineMs - Date.now());
       const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), Math.min(5500, rem));
-      const r = await fetch(`https://r.jina.ai/${docUrl}`, {
-        headers: { 'Accept': 'text/plain, text/markdown' },
-        signal: ctrl.signal
-      });
-      clearTimeout(t);
-      if (!r.ok) {
-        jinaStatus = r.status === 429 ? 'rate_limited' : 'error';
-      } else {
+      const t = setTimeout(() => ctrl.abort(), Math.min(5000, rem));
+      try {
+        const r = await fetch(`https://r.jina.ai/${targetDocUrl}`, {
+          headers: { 'Accept': 'text/plain, text/markdown' },
+          signal: ctrl.signal
+        });
+        clearTimeout(t);
+        if (!r.ok) {
+          return { status: r.status === 429 ? 'rate_limited' : 'error', doc: null };
+        }
         const text = await r.text();
         if (/title:\s*(?:access denied|access restricted|just a moment|attention required)/i.test(text) || /target url returned error 403/i.test(text)) {
           return { status: 'denied', doc: null };
         }
-        const parsed = parseJinaLegal(text, docUrl, fallbackTitle, docType);
+        const parsed = parseJinaLegal(text, targetDocUrl, fallbackTitle, docType);
         if (parsed) return { status: 'ok', doc: parsed };
-        jinaStatus = 'miss';
+        return { status: 'miss', doc: null };
+      } catch {
+        clearTimeout(t);
+        return { status: 'error', doc: null };
       }
-    } catch {
-      jinaStatus = 'error';
+    };
+
+    const primaryJina = await tryJinaFetch(cleanDocUrl);
+    if (primaryJina.doc) return primaryJina;
+    jinaStatus = primaryJina.status;
+
+    if ((jinaStatus === 'denied' || jinaStatus === 'miss') && !cleanDocUrl.includes('?') && !/\.(?:html?|php|aspx?|jsp)$/i.test(cleanDocUrl) && Date.now() < deadlineMs - 1200) {
+      const altSlashUrl = cleanDocUrl.endsWith('/') ? cleanDocUrl.replace(/\/+$/, '') : `${cleanDocUrl}/`;
+      if (altSlashUrl !== cleanDocUrl && /^https?:\/\/[^/]+\/.+/i.test(altSlashUrl)) {
+        const altJina = await tryJinaFetch(altSlashUrl);
+        if (altJina.doc) return altJina;
+        if (altJina.status === 'rate_limited') jinaStatus = 'rate_limited';
+      }
     }
 
-    if ((jinaStatus === 'rate_limited' || jinaStatus === 'error') && Date.now() < deadlineMs - 1000) {
+    // Direct browser CORS fetch (succeeds from residential user IPs when target/CDN exposes CORS headers)
+    if (jinaStatus !== 'miss' && Date.now() < deadlineMs - 1000) {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), Math.min(3000, Math.max(1000, deadlineMs - Date.now())));
+        const r = await fetch(cleanDocUrl, { mode: 'cors', signal: ctrl.signal });
+        clearTimeout(t);
+        if (r.ok) {
+          const html = await r.text();
+          const parsedHtml = parseHtmlFallbackLegal(html, cleanDocUrl, fallbackTitle, docType);
+          if (parsedHtml) return { status: 'ok', doc: parsedHtml };
+        }
+      } catch { }
+    }
+
+    // Public CORS HTML fallback when r.jina.ai was rate-limited, errored, or WAF-blocked
+    if ((jinaStatus === 'rate_limited' || jinaStatus === 'error' || jinaStatus === 'denied') && Date.now() < deadlineMs - 1000) {
       try {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), Math.min(4000, Math.max(1200, deadlineMs - Date.now())));
-        const r = await fetch(`https://api.allorigins.win/raw?url=${encodeURIComponent(docUrl)}`, {
+        const r = await fetch(`https://api.allorigins.win/raw?url=${encodeURIComponent(cleanDocUrl)}`, {
           signal: ctrl.signal
         });
         clearTimeout(t);
         if (r.ok) {
           const html = await r.text();
-          const parsedHtml = parseHtmlFallbackLegal(html, docUrl, fallbackTitle, docType);
+          const parsedHtml = parseHtmlFallbackLegal(html, cleanDocUrl, fallbackTitle, docType);
           if (parsedHtml) return { status: 'ok', doc: parsedHtml };
         }
       } catch { }
@@ -457,14 +493,15 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
   };
 
   const probeDoc = async (discoveredUrls, paths, fallbackTitle, docType) => {
-    const uniqueDiscovered = Array.from(new Set((discoveredUrls || []).filter(Boolean)));
+    const uniqueDiscovered = Array.from(new Set(
+      (discoveredUrls || []).filter(Boolean).map(u => String(u).trim().replace(/\\+$/, '').replace(/(\.html?)\/+$/i, '$1'))
+    ));
     if (uniqueDiscovered.length > 0) {
       const discResults = await Promise.all(
         uniqueDiscovered.slice(0, 3).map(dUrl => probeUrlDirect(dUrl, fallbackTitle, docType))
       );
       const foundDisc = discResults.find(r => r?.doc);
       if (foundDisc) return foundDisc.doc;
-      if (discResults.some(r => r?.status === 'rate_limited')) return null;
     }
 
     for (const baseOrigin of origins) {
@@ -478,9 +515,8 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
         const batchResults = await Promise.all(batch.map(u => probeUrlDirect(u, fallbackTitle, docType)));
         const found = batchResults.find(r => r?.doc);
         if (found) return found.doc;
-        if (batchResults.some(r => r?.status === 'rate_limited')) return null;
         accessDeniedCount += batchResults.filter(r => r?.status === 'denied').length;
-        if (accessDeniedCount >= 2) break;
+        if (accessDeniedCount >= 6) break;
       }
     }
     return null;
@@ -501,7 +537,7 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
   if ((needPrivacy && discoveredPrivacyCandidates.length === 0) || (needTerms && discoveredTermsCandidates.length === 0)) {
     try {
       const homeCtrl = new AbortController();
-      const homeTimer = setTimeout(() => homeCtrl.abort(), Math.min(5000, Math.max(1500, deadlineMs - Date.now())));
+      const homeTimer = setTimeout(() => homeCtrl.abort(), Math.min(3500, Math.max(1500, deadlineMs - Date.now())));
       const homeRes = await fetch(`https://r.jina.ai/${origins[0]}`, {
         headers: { 'Accept': 'text/plain, text/markdown' },
         signal: homeCtrl.signal
@@ -516,7 +552,8 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
         const extraTerms = [];
         const addHomeCandidate = (rawUrl, rawLabel) => {
           try {
-            const abs = new URL(rawUrl, homeBase).href;
+            const cleanedRaw = String(rawUrl || '').trim().replace(/\\+$/, '').replace(/(\.html?)\/+$/i, '$1');
+            const abs = new URL(cleanedRaw, homeBase).href;
             const uo = new URL(abs);
             const uHost = uo.hostname.toLowerCase();
             if (!uHost.endsWith(targetHostApex)) return;
@@ -563,28 +600,36 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
 
   const [pDoc, tDoc] = await Promise.all([
     needPrivacy ? probeDoc(discoveredPrivacyCandidates, [
+      '/privacy-policy',
       '/privacy-policy/',
+      '/privacy',
       '/privacy/',
+      '/terms/privacy',
+      '/terms/privacy/',
+      '/terms/privacy/?locale=en_US',
       '/information/privacy.html',
       '/legal/privacy-policy',
       '/legal/privacy',
-      '/terms/privacy/?locale=en_US',
-      '/terms/privacy/',
       '/privacy-statement',
       '/privacy_policy',
       '/us/english/information/privacy-policy/',
       '/en/legal/privacy-policy'
     ], `Privacy Policy - ${cleanHost}`, 'privacy') : null,
     needTerms ? probeDoc(discoveredTermsCandidates, [
+      '/terms',
       '/terms/',
-      '/terms-of-service/',
+      '/terms-of-use',
       '/terms-of-use/',
+      '/terms-of-service',
+      '/terms-of-service/',
+      '/terms/terms-of-use',
+      '/terms/terms-of-use/',
+      '/terms/terms-of-use/?locale=en_US',
       '/terms-and-conditions/',
       '/information/terms-and-conditions.html',
       '/legal/user-agreement/',
       '/legal/terms-of-service',
       '/legal/terms-and-conditions',
-      '/terms/terms-of-use/?locale=en_US',
       '/us/english/information/terms-and-conditions/'
     ], `Terms of Service - ${cleanHost}`, 'terms') : null
   ]);
@@ -617,7 +662,7 @@ export async function hydrateLegalDocumentsClient(targetUrl, existingDocs = null
   if (needInitialServerFetch && !options.skipServerApi) {
     try {
       const apiCtrl = new AbortController();
-      const apiTimer = setTimeout(() => apiCtrl.abort(), options.serverTimeoutMs || 22000);
+      const apiTimer = setTimeout(() => apiCtrl.abort(), options.serverTimeoutMs || 32000);
       const res = await fetch(`/api/legal?url=${encodeURIComponent(targetUrl)}`, { signal: apiCtrl.signal });
       clearTimeout(apiTimer);
       if (res.ok) {
@@ -649,7 +694,7 @@ export async function hydrateLegalDocumentsClient(targetUrl, existingDocs = null
         needPrivacy,
         needTerms,
         merged,
-        { timeoutMs: options.browserTimeoutMs || 9000 }
+        { timeoutMs: options.browserTimeoutMs || 12000 }
       );
       if (browserDocs.privacyPolicy || browserDocs.termsOfService) {
         errorMsg = null;

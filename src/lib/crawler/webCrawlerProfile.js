@@ -45,7 +45,7 @@ const webCrawlerProfile = {
   // Stage budget calculators (ensures local/production parity safely within Vercel's 60s maxDuration)
   canRunPhase2: (elapsed) => elapsed < 26000,
   canRunGatewayProbes: (elapsed) => elapsed < 30000,
-  maxLegalWaitMs: (elapsed) => Math.max(2000, Math.min(9000, 38000 - elapsed)),
+  maxLegalWaitMs: (elapsed) => Math.max(5000, Math.min(12000, 44000 - elapsed)),
   maxSubdomainBudgetMs: (elapsed) => Math.max(10000, Math.min(18000, 36000 - elapsed))
 };
 

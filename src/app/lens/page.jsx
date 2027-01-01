@@ -114,8 +114,9 @@ export default function LensDashboard() {
           ) {
             setIsSyncingLegal(true);
             hydrateLegalDocumentsClient(sessionUrl, sessionLegal, {
-              skipServerApi: Boolean(sessionLegal && !sessionLegal.timedOut),
-              browserTimeoutMs: 9000
+              skipServerApi: Boolean(sessionLegal && !sessionLegal.timedOut && !sessionLegal.firewallBlocked && (sessionLegal.privacyPolicy || sessionLegal.termsOfService)),
+              serverTimeoutMs: 32000,
+              browserTimeoutMs: 12000
             }).then(({ legalDocuments: hydratedLegal, upgraded }) => {
               if (!isMounted) return;
               if (upgraded && hydratedLegal) {
@@ -283,8 +284,9 @@ export default function LensDashboard() {
                 crawlTarget,
                 currentLegal,
                 {
-                  skipServerApi: Boolean(currentLegal && !currentLegal.timedOut),
-                  browserTimeoutMs: 8500
+                  skipServerApi: Boolean(currentLegal && !currentLegal.timedOut && !currentLegal.firewallBlocked && (currentLegal.privacyPolicy || currentLegal.termsOfService)),
+                  serverTimeoutMs: 28000,
+                  browserTimeoutMs: 12000
                 }
               );
               if (hydratedLegal) {

@@ -3889,9 +3889,9 @@ class UniversalApiCrawler {
           ? (() => {
               const elapsed = Date.now() - startTime;
               const profileLegalBudget = typeof profile.maxLegalWaitMs === 'function' ? profile.maxLegalWaitMs(elapsed) : 10000;
-              const remLegalBudget = Math.max(1500, (isServerless ? 38000 : maxCrawlTimeMs) - elapsed);
+              const remLegalBudget = Math.max(4000, (isServerless ? 44000 : maxCrawlTimeMs) - elapsed);
               const waitBudget = isServerless
-                ? Math.min(remLegalBudget, profileLegalBudget)
+                ? Math.min(remLegalBudget, Math.max(4000, profileLegalBudget))
                 : Math.min(remLegalBudget, Math.max(4000, profileLegalBudget));
               return Promise.race([
                 pLegalDocuments,
@@ -3945,7 +3945,7 @@ class UniversalApiCrawler {
             if (hasNewSignal || !resolvedLegal) {
               const elapsed = Date.now() - startTime;
               const suppWait = isServerless
-                ? Math.max(0, Math.min(7000, 41000 - elapsed))
+                ? Math.max(0, Math.min(8000, 46000 - elapsed))
                 : Math.max(0, Math.min(12000, maxCrawlTimeMs - elapsed));
               const supplemental = suppWait >= 1200 ? await Promise.race([
                 this.discoverLegalDocuments({
@@ -4001,7 +4001,7 @@ class UniversalApiCrawler {
         legalDocuments.policies = Array.isArray(legalDocuments.policies) ? legalDocuments.policies : [];
         legalDocuments.policiesCount = legalDocuments.policies.length;
         legalDocuments.policyHubUrls = Array.isArray(legalDocuments.policyHubUrls) ? legalDocuments.policyHubUrls : [];
-        if ((!legalDocuments.privacyPolicy || !legalDocuments.termsOfService) && (isWafChallenge || discoveryStrategy === 'perimeter_mesh_crawler' || discoveryStrategy === 'waf_resilient_edge_crawler' || !resolvedLegal)) {
+        if ((!legalDocuments.privacyPolicy || !legalDocuments.termsOfService) && (isWafChallenge || legalDocuments.firewallBlocked || legalDocuments.privacyRetrievalStatus === 'firewall_blocked' || legalDocuments.termsRetrievalStatus === 'firewall_blocked' || discoveryStrategy === 'perimeter_mesh_crawler' || discoveryStrategy === 'waf_resilient_edge_crawler' || !resolvedLegal)) {
           try {
             const statutoryFallback = this.generateStatutoryLegalDocuments({
               html,
@@ -8786,8 +8786,10 @@ class UniversalApiCrawler {
       }
 
       // Also harvest any absolute or root-relative URLs mentioning privacy or terms directly in HTML text/scripts
-      const urlMatches = pageHtml.match(/https?:\/\/[a-zA-Z0-9.\-_]+\.[a-zA-Z]{2,}[^\s"'<>)]*(?:privacy|terms-of-service|terms-of-use|terms-and-conditions|terms-conditions|terms|\btos\b|carriage)[^\s"'<>)]*/gi) || [];
-      for (const u of urlMatches) {
+      // Exclude backslashes so escaped Next.js __next_f strings (\"https://.../privacy.html\") never leave a trailing \ that new URL() converts into '/'
+      const urlMatches = pageHtml.match(/https?:\/\/[a-zA-Z0-9.\-_]+\.[a-zA-Z]{2,}[^\s"'<>()\\]*(?:privacy|terms-of-service|terms-of-use|terms-and-conditions|terms-conditions|terms|\btos\b|carriage)[^\s"'<>()\\]*/gi) || [];
+      for (const rawU of urlMatches) {
+        const u = rawU.replace(/\\+$/, '');
         if (this.isStaticAssetUrl(u)) continue;
         try {
           const resolved = new URL(this.decodeHtmlEntities(u)).href;
@@ -8808,11 +8810,11 @@ class UniversalApiCrawler {
       }
 
       // Also harvest from JSON attributes in script tags and inline state (e.g. Next.js, React, SPA state)
-      // e.g. "href":"/terms/privacy/", "url":"/terms-of-use", "link":"https://example.com/terms/privacy/"
-      const jsonAttrRegex = /["'](?:href|url|link|path)["']\s*:\s*["']([^"']*(?:privacy|terms|user[-_]agreement|conditions|disclaimer|tos|carriage)[^"']*)["']/gi;
+      // e.g. "href":"/terms/privacy/", \"url\":\"/terms-of-use\", "link":"https://example.com/terms/privacy/"
+      const jsonAttrRegex = /(?:\\)?["'](?:href|url|link|path)(?:\\)?["']\s*:\s*(?:\\)?["']([^"'\\]*(?:privacy|terms|user[-_]agreement|conditions|disclaimer|tos|carriage)[^"'\\]*)/gi;
       let jm;
       while ((jm = jsonAttrRegex.exec(pageHtml)) !== null) {
-        const raw = this.decodeHtmlEntities(jm[1] || '').trim();
+        const raw = this.decodeHtmlEntities(jm[1] || '').replace(/\\+$/, '').trim();
         if (!raw || raw.startsWith('#') || raw.startsWith('javascript:')) continue;
         if (this.isStaticAssetUrl(raw)) continue;
         // Expand tokenized legal URL templates discovered verbatim in site config/state (e.g. /legal/{region}/{language}/privacy_policy.html)
@@ -9678,7 +9680,8 @@ class UniversalApiCrawler {
 
       const probeSingle = async (rawCandidateUrl, probeOpts = {}) => {
         try {
-          let u = rawCandidateUrl;
+          let u = String(rawCandidateUrl || '').trim().replace(/\\+$/, '').replace(/(\.html?)\/+$/i, '$1');
+          if (!u) return null;
           if (u.startsWith('//')) u = `https:${u}`;
           if (u.startsWith('http://') && !u.includes('localhost')) {
             u = u.replace(/^http:\/\//i, 'https://');
@@ -10112,6 +10115,35 @@ class UniversalApiCrawler {
                     const relayCandTitle = (relayRes?.text?.match(/Title:\s*([^\n]+)/i)?.[1] || '').trim().toLowerCase();
                     if (homeTitle && relayCandTitle && homeTitle === relayCandTitle && !relayCandTitle.includes('privacy') && !relayCandTitle.includes('terms') && !relayCandTitle.includes('legal') && !relayCandTitle.includes('condition') && !relayCandTitle.includes('policy')) {
                       isRelayBlocked = true;
+                    }
+
+                    // Cache-key slash variant check: relays (e.g. r.jina.ai) key /terms/terms-of-use vs /terms/terms-of-use/ separately
+                    if (isRelayBlocked && !relayRateLimited && !u.includes('?') && !/\.(?:html?|php|aspx?|jsp)$/i.test(u)) {
+                      const altSlashUrl = u.endsWith('/') ? u.replace(/\/+$/, '') : `${u}/`;
+                      if (altSlashUrl && altSlashUrl !== u && /^https?:\/\/[^/]+\/.+/i.test(altSlashUrl)) {
+                        try {
+                          const altSlashRes = await this.safeFetch(`https://r.jina.ai/${altSlashUrl}`, {
+                            timeout: isExplicitUrl(u) ? (isServerlessEnv ? 5500 : 6500) : (isServerlessEnv ? 3500 : 4500),
+                            customHeaders: this.getRelayHeaders()
+                          });
+                          if (altSlashRes?.status === 429) relayRateLimited = true;
+                          const altSlashLower = (altSlashRes?.text || '').toLowerCase();
+                          const altSlashBlocked = !altSlashRes?.ok || altSlashRes?.status !== 200 || !altSlashRes?.text || altSlashRes.text.length < 500 ||
+                            altSlashLower.includes('target url returned error 403') ||
+                            altSlashLower.includes('target url returned error 404') ||
+                            altSlashLower.includes('target url returned error 503') ||
+                            altSlashLower.includes('title: page not found') ||
+                            altSlashLower.includes('we can’t find the page you’re looking for') ||
+                            this.isFirewallBlocked(altSlashRes);
+                          const altSlashTitle = (altSlashRes?.text?.match(/Title:\s*([^\n]+)/i)?.[1] || '').trim().toLowerCase();
+                          const altSlashHomeDup = Boolean(homeTitle && altSlashTitle && homeTitle === altSlashTitle && !altSlashTitle.includes('privacy') && !altSlashTitle.includes('terms') && !altSlashTitle.includes('legal') && !altSlashTitle.includes('condition') && !altSlashTitle.includes('policy'));
+                          if (!altSlashBlocked && !altSlashHomeDup) {
+                            relayRes = altSlashRes;
+                            lowerRelay = altSlashLower;
+                            isRelayBlocked = false;
+                          }
+                        } catch { }
+                      }
                     }
                   }
 
@@ -10727,26 +10759,44 @@ class UniversalApiCrawler {
         return (bLegal + bPrimary) - (aLegal + aPrimary);
       });
 
-      // Inspect all in-memory cached scripts first (zero network cost) plus up to 10 network-fetched scripts
+      // Inspect all in-memory cached scripts first (zero network cost) plus parallel-batched network-fetched scripts
       const cachedScripts = sortedScripts.filter(su => Boolean(scriptContents?.get?.(su)));
       const uncachedScripts = sortedScripts.filter(su => !scriptContents?.get?.(su)).slice(0, 10);
       const scriptQueue = Array.from(new Set([...cachedScripts, ...uncachedScripts]));
       const inspectedScripts = new Set();
       let networkFetchCount = 0;
-      while (scriptQueue.length > 0 && networkFetchCount < 14) {
+      const spaStartMs = Date.now();
+      const maxSpaBudgetMs = 10000;
+      while (scriptQueue.length > 0 && networkFetchCount < 14 && Date.now() - spaStartMs < maxSpaBudgetMs) {
         if (privacyPolicy && termsOfService) break;
-        const sUrl = scriptQueue.shift();
-        if (!sUrl || inspectedScripts.has(sUrl)) continue;
-        inspectedScripts.add(sUrl);
-
-        let jsCode = scriptContents?.get?.(sUrl);
-        if (!jsCode) {
-          networkFetchCount++;
-          const fetchRes = await this.safeFetch(sUrl, { timeout: 10000, customHeaders, context: 'script', origin });
-          if (fetchRes.ok && fetchRes.text) {
-            jsCode = fetchRes.text;
+        const batchUrls = [];
+        const batchCodes = [];
+        while (scriptQueue.length > 0 && batchUrls.length < 4) {
+          const sUrl = scriptQueue.shift();
+          if (!sUrl || inspectedScripts.has(sUrl)) continue;
+          inspectedScripts.add(sUrl);
+          const cached = scriptContents?.get?.(sUrl);
+          if (cached) {
+            batchCodes.push({ sUrl, jsCode: cached });
+          } else if (networkFetchCount < 14) {
+            networkFetchCount++;
+            batchUrls.push(sUrl);
           }
         }
+        if (batchUrls.length > 0) {
+          const fetched = await Promise.allSettled(
+            batchUrls.map(su => this.safeFetch(su, { timeout: 4500, customHeaders, context: 'script', origin }))
+          );
+          for (let bi = 0; bi < fetched.length; bi++) {
+            const fr = fetched[bi];
+            if (fr.status === 'fulfilled' && fr.value?.ok && fr.value?.text) {
+              batchCodes.push({ sUrl: batchUrls[bi], jsCode: fr.value.text });
+            }
+          }
+        }
+
+        for (const { sUrl, jsCode } of batchCodes) {
+          if (privacyPolicy && termsOfService) break;
 
         if (!jsCode || typeof jsCode !== 'string' || jsCode.length < 300) continue;
 
@@ -11144,6 +11194,7 @@ class UniversalApiCrawler {
               else termsOfService = docObj;
             }
           }
+        }
         }
       }
     } catch (e) {

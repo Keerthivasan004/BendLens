@@ -503,8 +503,9 @@ CREATE TABLE orders (
               normalizedUrl,
               currentLegal,
               {
-                skipServerApi: Boolean(currentLegal && !currentLegal.timedOut),
-                browserTimeoutMs: 8500
+                skipServerApi: Boolean(currentLegal && !currentLegal.timedOut && !currentLegal.firewallBlocked && (currentLegal.privacyPolicy || currentLegal.termsOfService)),
+                serverTimeoutMs: 28000,
+                browserTimeoutMs: 12000
               }
             );
             if (hydratedLegal) {
