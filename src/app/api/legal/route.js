@@ -30,7 +30,9 @@ export async function GET(request) {
       return NextResponse.json({ success: false, error: 'URL parameter is required' }, { status: 400 });
     }
 
-    const legalDocuments = await UniversalApiCrawler.fetchLegalDocuments(targetUrl);
+    const skipPrivacy = searchParams.get('skipPrivacy') === '1' || searchParams.get('skipPrivacy') === 'true';
+    const skipTerms = searchParams.get('skipTerms') === '1' || searchParams.get('skipTerms') === 'true';
+    const legalDocuments = await UniversalApiCrawler.fetchLegalDocuments(targetUrl, { skipPrivacy, skipTerms });
 
     return NextResponse.json({
       success: true,
@@ -60,7 +62,9 @@ export async function POST(request) {
     }
 
     const customHeaders = body.headers || body.customHeaders || {};
-    const legalDocuments = await UniversalApiCrawler.fetchLegalDocuments(targetUrl, { customHeaders });
+    const skipPrivacy = Boolean(body.skipPrivacy);
+    const skipTerms = Boolean(body.skipTerms);
+    const legalDocuments = await UniversalApiCrawler.fetchLegalDocuments(targetUrl, { customHeaders, skipPrivacy, skipTerms });
 
     return NextResponse.json({
       success: true,

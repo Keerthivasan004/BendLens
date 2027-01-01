@@ -313,16 +313,45 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
     }
     const titleMatch = rawText.match(/^Title:\s*([^\r\n]+)/im);
     const finalUrlMatch = rawText.match(/^Final URL:\s*(https?:\/\/[^\s\r\n]+)/im);
+    const resolvedUrl = (finalUrlMatch?.[1] || docUrl).trim();
     const title = (titleMatch?.[1] || fallbackTitle).trim();
     const titleLower = title.toLowerCase();
-    const relevant = docType === 'privacy'
-      ? (titleLower.includes('privacy') || titleLower.includes('data protection') || lower.includes('personal data'))
-      : (titleLower.includes('terms') || titleLower.includes('condition') || titleLower.includes('agreement') || lower.includes('governing law'));
-    if (!relevant) return null;
-    const cleaned = sanitizeLegalMarkdown(rawText, cleanHost, origins[0], docUrl);
+    const cleaned = sanitizeLegalMarkdown(rawText, cleanHost, origins[0], resolvedUrl);
     const words = cleaned.split(/\s+/).filter(Boolean);
     if (words.length < 80) return null;
-    const resolvedUrl = (finalUrlMatch?.[1] || docUrl).trim();
+
+    const leadingHeading = (cleaned.match(/^\s*#{1,2}\s+([^\r\n]+)/m)?.[1] || '').toLowerCase();
+    const candPath = (() => { try { return new URL(resolvedUrl).pathname.toLowerCase(); } catch { return ''; } })();
+    if ((candPath === '/' || candPath === '') && !/\b(?:privacy|terms|condition|agreement|policy)\b/i.test(titleLower)) {
+      return null;
+    }
+
+    const isOtherDoc = docType === 'privacy'
+      ? (/\b(?:cookie\s+(?:policy|notice)|terms\s+of\s+(?:service|use)|terms\s+(?:and|&)\s+conditions)\b/i.test(titleLower) && !titleLower.includes('privacy') && !titleLower.includes('data protection'))
+      : (/\b(?:privacy\s+(?:policy|notice|statement)|cookie\s+(?:policy|notice)|data\s+protection)\b/i.test(titleLower) && !/\b(?:terms|conditions|agreement|disclaimer)\b/i.test(titleLower));
+    if (isOtherDoc) return null;
+
+    const titleRelevant = docType === 'privacy'
+      ? (titleLower.includes('privacy') || titleLower.includes('data protection') || leadingHeading.includes('privacy') || leadingHeading.includes('data protection'))
+      : (/\b(?:terms|conditions?|user\s+agreement|agreement|disclaimer|acceptable\s+use|eula|carriage)\b/i.test(titleLower) || /\b(?:terms|conditions?|agreement|disclaimer)\b/i.test(leadingHeading));
+
+    if (!titleRelevant) {
+      const urlLegal = docType === 'privacy'
+        ? /(?:privacy|data-protection|datenschutz)/i.test(candPath)
+        : /(?:terms|condition|user-agreement|agreement|disclaimer|legal\/ssa)/i.test(candPath);
+      if (!urlLegal || words.length < 300) return null;
+      const bodyLower = cleaned.toLowerCase();
+      const signals = docType === 'privacy'
+        ? ['personal data', 'personal information', 'information we collect', 'data protection', 'cookies', 'third parties', 'privacy policy', 'privacy notice', 'data retention']
+        : ['limitation of liability', 'intellectual property', 'governing law', 'dispute resolution', 'arbitration', 'termination', 'warranties', 'terms of use', 'terms of service', 'terms and conditions'];
+      let matched = 0;
+      for (const sig of signals) {
+        if (bodyLower.includes(sig)) matched++;
+        if (matched >= 3) break;
+      }
+      if (matched < 3) return null;
+    }
+
     return {
       title,
       url: resolvedUrl,
@@ -414,12 +443,39 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
     }
   };
 
+  const harvestMarkdownLinks = (text, baseUrl) => {
+    if (!text || typeof text !== 'string') return;
+    const mdRx = /\[([^\]]+)\]\((https?:\/\/[^)\s]+|\/[^)\s]+)\)/gi;
+    let m;
+    while ((m = mdRx.exec(text)) !== null) {
+      try {
+        const cleanedRaw = String(m[2] || '').trim().replace(/\\+$/, '').replace(/(\.html?)\/+$/i, '$1');
+        const abs = new URL(cleanedRaw, baseUrl).href;
+        const uo = new URL(abs);
+        const targetHostApex = origins[0].replace(/^https?:\/\/(?:www\.)?/i, '').split('/')[0].toLowerCase();
+        if (!uo.hostname.toLowerCase().endsWith(targetHostApex)) continue;
+        const pLower = uo.pathname.toLowerCase();
+        const combined = `${m[1]} ${pLower}`.toLowerCase();
+        const strictlyPriv = /(?:privacy|data-protection)/i.test(pLower) && !/(?:terms|condition|agreement|tos|legal\/ssa)/i.test(pLower);
+        const strictlyTerms = /(?:terms|condition|user-agreement|agreement|disclaimer|tos)/i.test(pLower) && !/(?:privacy|data-protection)/i.test(pLower);
+        if (!strictlyTerms && /(?:privacy|data-protection|datenschutz|confidentialit)/i.test(combined) && !/cookie-?settings|privacy-?prefs|ub-privacy/i.test(combined)) {
+          if (!discoveredPrivacyCandidates.includes(abs)) discoveredPrivacyCandidates.push(abs);
+        }
+        if (!strictlyPriv && /(?:terms-of-use|terms-of-service|terms-and-conditions|terms|user-agreement|conditions-of-carriage|disclaimer)/i.test(combined) && !/loyalty|career|candidate/i.test(combined)) {
+          if (!discoveredTermsCandidates.includes(abs)) discoveredTermsCandidates.push(abs);
+        }
+      } catch { }
+    }
+  };
+
+  let browserRelayLimited = false;
   const probeUrlDirect = async (docUrl, fallbackTitle, docType) => {
     const cleanDocUrl = String(docUrl || '').trim().replace(/\\+$/, '').replace(/(\.html?)\/+$/i, '$1');
     if (!cleanDocUrl) return { status: 'error', doc: null };
 
     let jinaStatus = 'error';
     const tryJinaFetch = async (targetDocUrl) => {
+      if (browserRelayLimited) return { status: 'rate_limited', doc: null };
       const rem = Math.max(1500, deadlineMs - Date.now());
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), Math.min(5000, rem));
@@ -430,6 +486,7 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
         });
         clearTimeout(t);
         if (!r.ok) {
+          if (r.status === 429) browserRelayLimited = true;
           return { status: r.status === 429 ? 'rate_limited' : 'error', doc: null };
         }
         const text = await r.text();
@@ -437,7 +494,11 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
           return { status: 'denied', doc: null };
         }
         const parsed = parseJinaLegal(text, targetDocUrl, fallbackTitle, docType);
-        if (parsed) return { status: 'ok', doc: parsed };
+        if (parsed) {
+          harvestMarkdownLinks(text, parsed.url || targetDocUrl);
+          return { status: 'ok', doc: parsed };
+        }
+        harvestMarkdownLinks(text, targetDocUrl);
         return { status: 'miss', doc: null };
       } catch {
         clearTimeout(t);
@@ -449,7 +510,7 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
     if (primaryJina.doc) return primaryJina;
     jinaStatus = primaryJina.status;
 
-    if ((jinaStatus === 'denied' || jinaStatus === 'miss') && !cleanDocUrl.includes('?') && !/\.(?:html?|php|aspx?|jsp)$/i.test(cleanDocUrl) && Date.now() < deadlineMs - 1200) {
+    if ((jinaStatus === 'denied' || jinaStatus === 'miss') && !browserRelayLimited && !cleanDocUrl.includes('?') && !/\.(?:html?|php|aspx?|jsp)$/i.test(cleanDocUrl) && Date.now() < deadlineMs - 1200) {
       const altSlashUrl = cleanDocUrl.endsWith('/') ? cleanDocUrl.replace(/\/+$/, '') : `${cleanDocUrl}/`;
       if (altSlashUrl !== cleanDocUrl && /^https?:\/\/[^/]+\/.+/i.test(altSlashUrl)) {
         const altJina = await tryJinaFetch(altSlashUrl);
@@ -601,39 +662,44 @@ export async function tryBrowserLegalFallback(effectiveUrl, needPrivacy, needTer
   const [pDoc, tDoc] = await Promise.all([
     needPrivacy ? probeDoc(discoveredPrivacyCandidates, [
       '/privacy-policy',
-      '/privacy-policy/',
       '/privacy',
-      '/privacy/',
-      '/terms/privacy',
       '/terms/privacy/',
-      '/terms/privacy/?locale=en_US',
-      '/information/privacy.html',
       '/legal/privacy-policy',
+      '/legal/privacy-notice',
       '/legal/privacy',
+      '/privacy-notice',
+      '/information/privacy.html',
       '/privacy-statement',
       '/privacy_policy',
+      '/terms/privacy/?locale=en_US',
       '/us/english/information/privacy-policy/',
       '/en/legal/privacy-policy'
     ], `Privacy Policy - ${cleanHost}`, 'privacy') : null,
     needTerms ? probeDoc(discoveredTermsCandidates, [
       '/terms',
-      '/terms/',
-      '/terms-of-use',
-      '/terms-of-use/',
       '/terms-of-service',
-      '/terms-of-service/',
+      '/terms-of-use',
       '/terms/terms-of-use',
-      '/terms/terms-of-use/',
-      '/terms/terms-of-use/?locale=en_US',
       '/terms-and-conditions/',
-      '/information/terms-and-conditions.html',
-      '/legal/user-agreement/',
+      '/legal/terms',
       '/legal/terms-of-service',
       '/legal/terms-and-conditions',
+      '/legal/ssa',
+      '/information/terms-and-conditions.html',
+      '/legal/user-agreement/',
+      '/terms/terms-of-use/?locale=en_US',
       '/us/english/information/terms-and-conditions/'
     ], `Terms of Service - ${cleanHost}`, 'terms') : null
   ]);
-  return { privacyPolicy: pDoc, termsOfService: tDoc };
+  let finalP = pDoc;
+  let finalT = tDoc;
+  if (needPrivacy && !finalP && discoveredPrivacyCandidates.length > 0 && Date.now() < deadlineMs - 800) {
+    finalP = await probeDoc(discoveredPrivacyCandidates, [], `Privacy Policy - ${cleanHost}`, 'privacy');
+  }
+  if (needTerms && !finalT && discoveredTermsCandidates.length > 0 && Date.now() < deadlineMs - 800) {
+    finalT = await probeDoc(discoveredTermsCandidates, [], `Terms of Service - ${cleanHost}`, 'terms');
+  }
+  return { privacyPolicy: finalP, termsOfService: finalT };
 }
 
 /**
@@ -650,20 +716,18 @@ export async function hydrateLegalDocumentsClient(targetUrl, existingDocs = null
   let errorMsg = null;
   let upgraded = false;
 
+  const hasValidPNow = isValidLiveLegalDoc(getPrivacyDocCandidate(merged));
+  const hasValidTNow = isValidLiveLegalDoc(getTermsDocCandidate(merged));
   const needInitialServerFetch =
     force ||
-    (!options.skipServerApi && (
-      !merged ||
-      merged.timedOut ||
-      !isValidLiveLegalDoc(getPrivacyDocCandidate(merged)) ||
-      !isValidLiveLegalDoc(getTermsDocCandidate(merged))
-    ));
+    (!options.skipServerApi && (!merged || merged.timedOut || !hasValidPNow || !hasValidTNow));
 
   if (needInitialServerFetch && !options.skipServerApi) {
     try {
       const apiCtrl = new AbortController();
       const apiTimer = setTimeout(() => apiCtrl.abort(), options.serverTimeoutMs || 32000);
-      const res = await fetch(`/api/legal?url=${encodeURIComponent(targetUrl)}`, { signal: apiCtrl.signal });
+      const skipQuery = (!force && hasValidPNow) ? '&skipPrivacy=1' : ((!force && hasValidTNow) ? '&skipTerms=1' : '');
+      const res = await fetch(`/api/legal?url=${encodeURIComponent(targetUrl)}${skipQuery}`, { signal: apiCtrl.signal });
       clearTimeout(apiTimer);
       if (res.ok) {
         const ct = (res.headers.get('content-type') || '').toLowerCase();

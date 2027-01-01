@@ -116,9 +116,12 @@ class UniversalApiCrawler {
       // Share a lightweight concurrency limit (max 2) across parallel privacy/terms probes
       // so speculative batches never burst markdown.new into HTTP 429 on serverless IPs.
       if (!UniversalApiCrawler._altRelayState) {
-        UniversalApiCrawler._altRelayState = { active: 0, queue: [] };
+        UniversalApiCrawler._altRelayState = { active: 0, queue: [], consecutiveServerErrors: 0, blockedUntil: 0 };
       }
       const state = UniversalApiCrawler._altRelayState;
+      if (state.blockedUntil && Date.now() < state.blockedUntil) {
+        return { ok: false, status: 503, text: '', serverDown: true };
+      }
       const acquire = () => new Promise((resolve) => {
         if (state.active < 2) {
           state.active++;
@@ -155,8 +158,15 @@ class UniversalApiCrawler {
         release();
       }
       if (!res?.ok || res.status !== 200 || !res.text || res.text.length < 500) {
-        return { ok: false, status: res?.status || 0, text: '' };
+        if (!res || res.status === 0 || res.status >= 500) {
+          state.consecutiveServerErrors = (state.consecutiveServerErrors || 0) + 1;
+          if (state.consecutiveServerErrors >= 2) {
+            state.blockedUntil = Date.now() + 45000;
+          }
+        }
+        return { ok: false, status: res?.status || 0, text: '', serverDown: !res || res.status >= 500 || res.status === 0 };
       }
+      state.consecutiveServerErrors = 0;
       const lower = res.text.toLowerCase();
       const isBad =
         lower.includes('target url returned error 403') ||
@@ -3888,11 +3898,11 @@ class UniversalApiCrawler {
         const pLegalTask = pLegalDocuments
           ? (() => {
               const elapsed = Date.now() - startTime;
-              const profileLegalBudget = typeof profile.maxLegalWaitMs === 'function' ? profile.maxLegalWaitMs(elapsed) : 10000;
-              const remLegalBudget = Math.max(4000, (isServerless ? 44000 : maxCrawlTimeMs) - elapsed);
+              const profileLegalBudget = typeof profile.maxLegalWaitMs === 'function' ? profile.maxLegalWaitMs(elapsed) : 14000;
+              const remLegalBudget = Math.max(6000, (isServerless ? 46000 : maxCrawlTimeMs) - elapsed);
               const waitBudget = isServerless
-                ? Math.min(remLegalBudget, Math.max(4000, profileLegalBudget))
-                : Math.min(remLegalBudget, Math.max(4000, profileLegalBudget));
+                ? Math.min(remLegalBudget, Math.max(6000, profileLegalBudget))
+                : Math.min(remLegalBudget, Math.max(6000, profileLegalBudget));
               return Promise.race([
                 pLegalDocuments,
                 new Promise((resolve) => setTimeout(() => resolve(null), waitBudget))
@@ -3945,8 +3955,8 @@ class UniversalApiCrawler {
             if (hasNewSignal || !resolvedLegal) {
               const elapsed = Date.now() - startTime;
               const suppWait = isServerless
-                ? Math.max(0, Math.min(8000, 46000 - elapsed))
-                : Math.max(0, Math.min(12000, maxCrawlTimeMs - elapsed));
+                ? Math.max(0, Math.min(10000, 48000 - elapsed))
+                : Math.max(0, Math.min(14000, maxCrawlTimeMs - elapsed));
               const supplemental = suppWait >= 1200 ? await Promise.race([
                 this.discoverLegalDocuments({
                   html,
@@ -8737,7 +8747,15 @@ class UniversalApiCrawler {
             if (!origin.includes('://pay.') && (lowerRes.includes('://pay.') || lowerHref.includes('://pay.'))) {
               continue;
             }
-            if (
+            const resPathLower = resObj.pathname.toLowerCase();
+            const isActionOrPrompt = /\/(?:copilot|share|sharer|intent|login|signin|signup|oauth)\b/i.test(resPathLower) || /[?&](?:prompt|text|url|next|redirect(?:_to|_uri)?)=/i.test(resObj.search);
+            if (isActionOrPrompt) continue;
+            const pathPlusSafeQuery = `${resPathLower}${/[?&](?:nodeid|docid|id|page|section)=/i.test(resObj.search) ? resObj.search.toLowerCase() : ''}`;
+            const isStrictlyPrivacyPath = (pathPlusSafeQuery.includes('privacy') || pathPlusSafeQuery.includes('data-protection') || pathPlusSafeQuery.includes('datenschutz') || pathPlusSafeQuery.includes('confidentialite')) &&
+              !(pathPlusSafeQuery.includes('terms') || pathPlusSafeQuery.includes('condition') || pathPlusSafeQuery.includes('agreement') || pathPlusSafeQuery.includes('/ssa') || pathPlusSafeQuery.includes('/consumer') || pathPlusSafeQuery.includes('/tos') || pathPlusSafeQuery.includes('disclaimer'));
+            const isStrictlyTermsPath = (pathPlusSafeQuery.includes('terms') || pathPlusSafeQuery.includes('condition') || pathPlusSafeQuery.includes('/tos') || pathPlusSafeQuery.includes('eula') || pathPlusSafeQuery.includes('user-agreement') || pathPlusSafeQuery.includes('disclaimer')) &&
+              !pathPlusSafeQuery.includes('privacy');
+            if (!isStrictlyTermsPath && (
               lowerHref.includes('privacy') || lowerText.includes('privacy') ||
               lowerHref.includes('data-protection') || lowerText.includes('data protection') ||
               lowerHref.includes('datenschutz') || lowerText.includes('datenschutz') ||
@@ -8745,11 +8763,11 @@ class UniversalApiCrawler {
               lowerHref.includes('privacidad') || lowerText.includes('privacidad') ||
               lowerHref.includes('privacidade') || lowerText.includes('privacidade') ||
               lowerHref.includes('cyber-security-charter')
-            ) {
+            )) {
               addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
               registerPolicyItem(resolved, rawText, 'html_privacy_link');
             }
-            if (
+            if (!isStrictlyPrivacyPath && (
               lowerHref.includes('terms') || lowerText.includes('terms') ||
               lowerHref.includes('condition') || lowerText.includes('condition') ||
               lowerHref.includes('user-agreement') || lowerText.includes('user agreement') ||
@@ -8763,7 +8781,7 @@ class UniversalApiCrawler {
               lowerHref.includes('/cgu') || lowerHref.includes('mentions-legales') ||
               lowerHref.includes('terminos') || lowerText.includes('términos') || lowerText.includes('terminos') ||
               lowerHref.includes('termos') || lowerText.includes('termos')
-            ) {
+            )) {
               addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
               registerPolicyItem(resolved, rawText, 'html_terms_link');
             }
@@ -8799,12 +8817,15 @@ class UniversalApiCrawler {
           const isEligibleExternal = !isFirstParty && !isUnrelatedThirdPartyLegalDomain(linkApex);
 
           if (isFirstParty || isEligibleExternal) {
+            const uo = new URL(resolved);
+            const pathOnly = uo.pathname.toLowerCase();
+            if (/\/(?:copilot|share|sharer|intent|login|signin|signup|oauth)\b/i.test(pathOnly) || /[?&](?:prompt|text|url|next|redirect(?:_to|_uri)?)=/i.test(uo.search)) continue;
             const lower = resolved.toLowerCase();
             if (!origin.includes('://pay.') && lower.includes('://pay.')) {
               continue;
             }
-            if (lower.includes('privacy')) addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
-            if (lower.includes('terms') || lower.includes('condition') || lower.includes('tos') || lower.includes('disclaimer')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
+            if (pathOnly.includes('privacy')) addDiscoveredLegalUrl(discoveredPrivacyUrls, resolved);
+            if (pathOnly.includes('terms') || pathOnly.includes('condition') || pathOnly.includes('/tos') || pathOnly.includes('disclaimer')) addDiscoveredLegalUrl(discoveredTermsUrls, resolved);
           }
         } catch { }
       }
@@ -9232,6 +9253,10 @@ class UniversalApiCrawler {
       '/policies/privacy',
       '/legal/privacy-policy/',
       '/legal/privacy-policy',
+      '/legal/privacy-notice/',
+      '/legal/privacy-notice',
+      '/privacy-notice/',
+      '/privacy-notice',
       '/legal/privacy/',
       '/legal/privacy',
       '/policies/privacy-notice/',
@@ -9502,8 +9527,8 @@ class UniversalApiCrawler {
         else if (normPath === '/privacy') score += 165;
         else if (normPath === '/terms/privacy' || normPath === '/terms/privacy-policy') score += 163;
         else if (normPath === '/information/privacy.html') score += 160;
-        else if (normPath === '/legal/privacy-policy' || normPath === '/legal/privacy') score += 155;
-        else if (normPath === '/information/privacy') score += 150;
+        else if (normPath === '/legal/privacy-policy' || normPath === '/legal/privacy' || normPath === '/legal/privacy-notice') score += 155;
+        else if (normPath === '/information/privacy' || normPath === '/privacy-notice') score += 150;
         else if (normPath === '/privacy_policy' || normPath === '/privacy.html') score += 145;
         else if (l.includes('privacystatement') || l.includes('privacy-statement')) score += 110;
         else if (l.includes('site-policy/privacy-policies') || l.includes('site/privacy')) score += 85;
@@ -9512,10 +9537,11 @@ class UniversalApiCrawler {
         else if (normPath.endsWith('/privacy')) score += 70;
         else if (l.includes('/privacy/') || l.includes('/privacy')) score += 50;
         else if (l.includes('privacy-notice') || l.includes('privacy_notice')) score += 60;
-        if (l.includes('ub-privacy') || l.includes('dpa') || l.includes('brazil') || l.includes('addendum') || l.includes('employee') || l.includes('candidate')) score -= 45;
+        if (l.includes('ub-privacy') || l.includes('dpa') || l.includes('brazil') || l.includes('addendum') || l.includes('employee') || l.includes('candidate') || l.includes('applicant') || l.includes('recruit') || l.includes('student-privacy')) score -= 60;
         if (l.includes('privacyprefs') || l.includes('ad-preferences') || l.includes('cookie-settings') || l.includes('cookies')) score -= 60;
         if (l.includes('terms-of-use') || l.includes('terms-of-service')) score -= 25;
         if (l.includes('carriage')) score -= 30;
+        if (/[?&](?:prompt|text|url|next|redirect)=/i.test(l)) score -= 200;
       } else {
         // Universal canonical terms paths on primary origin rank at the top, with /information/terms-and-conditions.html
         // kept inside Batch 0 so Akamai-protected airline sites resolve before relay rate limits hit.
@@ -9524,10 +9550,10 @@ class UniversalApiCrawler {
         else if (normPath === '/terms') score += 166;
         else if (normPath === '/information/terms-and-conditions.html') score += 164;
         else if (normPath === '/terms-and-conditions' || normPath === '/terms/terms-and-conditions') score += 160;
-        else if (normPath === '/legal/terms-of-service' || normPath === '/legal/terms-of-use' || normPath === '/legal/terms-and-conditions' || normPath === '/legal/terms') score += 152;
+        else if (normPath === '/legal/terms-of-service' || normPath === '/legal/terms-of-use' || normPath === '/legal/terms-and-conditions' || normPath === '/legal/terms' || normPath === '/legal/ssa' || normPath === '/legal/consumer') score += 152;
         else if (normPath === '/information/terms-and-conditions') score += 150;
         else if (normPath === '/terms-conditions' || normPath === '/tos' || normPath === '/terms.html') score += 140;
-        else if (normPath === '/legal/user-agreement' || normPath === '/legal/user_agreement' || normPath === '/legal/ssa' || normPath === '/legal/consumer') score += 130;
+        else if (normPath === '/legal/user-agreement' || normPath === '/legal/user_agreement') score += 135;
         else if (normPath === '/loyalty/terms-and-conditions.html') score += 65;
         else if (l.includes('terms-of-use') || l.includes('terms_of_use') || l.includes('terms-of-service') || l.includes('terms_of_service')) score += 95;
         else if (l.includes('user_agreement') || l.includes('user-agreement')) score += 85;
@@ -9539,15 +9565,44 @@ class UniversalApiCrawler {
         else if (l.includes('website-policy') || l.includes('disclaimer')) score += 25;
         if (l.includes('/loyalty/') || l.includes('/careers/') || l.includes('/candidate') || l.includes('/instructor') || l.includes('/affiliate') || l.includes('/vendor') || l.includes('/promotions') || l.includes('/genai') || l.includes('/beta') || l.includes('/events') || l.includes('/po/') || l.includes('/msa') || l.includes('/dpa') || l.includes('/mnda') || l.includes('/upro') || l.includes('/corpu')) score -= 60;
         if (l.includes('_v2') || l.includes('-v2')) score += 10;
-        if (l.includes('privacy')) score -= 25;
+        if (l.includes('privacy')) score -= 35;
+        if (/[?&](?:prompt|text|url|next|redirect)=/i.test(l)) score -= 200;
       }
       // Slight tie-breaker so unlocalized canonical paths stay ahead of ?locale= duplicates in Batch 0
       if (l.includes('?locale=')) score -= 4;
       return score;
     };
 
+    // Shared relay concurrency & rate-limit state across Privacy & Terms probes so we never
+    // blast r.jina.ai into HTTP 429 or re-probe already failed URLs during cross-link retries.
+    const isServerlessDiscover = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+    const maxRelayConcurrency = isServerlessDiscover ? 1 : 2;
+    let sharedRelayRateLimited = false;
+    let sharedRelayCooldownUntil = 0;
+    let sharedRelay429Count = 0;
+    let sharedAltRelayRateLimited = false;
+    let sharedAltRelayDownCount = 0;
+    let sharedActiveRelayCount = 0;
+    const sharedRelayWaitQueue = [];
+    const acquireSharedRelaySlot = () => new Promise((resolve) => {
+      if (sharedActiveRelayCount < maxRelayConcurrency) {
+        sharedActiveRelayCount++;
+        resolve();
+      } else {
+        sharedRelayWaitQueue.push(() => { sharedActiveRelayCount++; resolve(); });
+      }
+    });
+    const releaseSharedRelaySlot = () => {
+      sharedActiveRelayCount = Math.max(0, sharedActiveRelayCount - 1);
+      if (sharedRelayWaitQueue.length > 0 && sharedActiveRelayCount < maxRelayConcurrency) {
+        const next = sharedRelayWaitQueue.shift();
+        if (next) next();
+      }
+    };
+    const sharedProbedUrls = new Set();
+
     const tryFetchCandidates = async (candidates, docType, defaultTitle) => {
-      const isServerlessEnv = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+      const isServerlessEnv = isServerlessDiscover;
       const normalizeExplicitKey = (u) => {
         const clean = stripLegalTrackingParams(u);
         try {
@@ -9657,26 +9712,9 @@ class UniversalApiCrawler {
       const unblockerBlockedByHost = new Map();
       let unblockerAttemptsCount = 0;
       let sawFirewallBlock = false;
-      let relayRateLimited = false;
-      let altRelayRateLimited = false;
       let specDeadlineMs = Infinity;
-      let activeRelayCount = 0;
-      const relayWaitQueue = [];
-      const acquireRelaySlot = () => new Promise((resolve) => {
-        if (activeRelayCount < 4) {
-          activeRelayCount++;
-          resolve();
-        } else {
-          relayWaitQueue.push(() => { activeRelayCount++; resolve(); });
-        }
-      });
-      const releaseRelaySlot = () => {
-        activeRelayCount = Math.max(0, activeRelayCount - 1);
-        if (relayWaitQueue.length > 0 && activeRelayCount < 4) {
-          const next = relayWaitQueue.shift();
-          if (next) next();
-        }
-      };
+      const acquireRelaySlot = acquireSharedRelaySlot;
+      const releaseRelaySlot = releaseSharedRelaySlot;
 
       const probeSingle = async (rawCandidateUrl, probeOpts = {}) => {
         try {
@@ -9686,6 +9724,9 @@ class UniversalApiCrawler {
           if (u.startsWith('http://') && !u.includes('localhost')) {
             u = u.replace(/^http:\/\//i, 'https://');
           }
+          const probeKey = `${docType}:${probeOpts.skipRelay ? 'direct' : 'full'}:${normalizeExplicitKey(u)}`;
+          if (sharedProbedUrls.has(probeKey)) return null;
+          sharedProbedUrls.add(probeKey);
 
           if (!isExplicitUrl(u) && Date.now() > specDeadlineMs) {
             return null;
@@ -10075,12 +10116,12 @@ class UniversalApiCrawler {
             let relayConfirmed404 = false;
             // Try Gateway Relays (primary: r.jina.ai, secondary fallback: markdown.new, optional configured unblocker) for high-priority or explicitly declared legal links.
             // Each relay tracks its own 429 rate-limit circuit breaker so a spike on one gateway never kills production.
-            if (!relayRateLimited || !altRelayRateLimited || isExplicitUrl(u) || this.hasConfiguredUnblocker()) {
+            if (!sharedRelayRateLimited || !sharedAltRelayRateLimited || isExplicitUrl(u) || this.hasConfiguredUnblocker()) {
               let heldRelaySlot = false;
               try {
                 await acquireRelaySlot();
                 heldRelaySlot = true;
-                if ((relayRateLimited && altRelayRateLimited && !isExplicitUrl(u) && !this.hasConfiguredUnblocker()) || (Date.now() > specDeadlineMs && !isExplicitUrl(u))) {
+                if ((sharedRelayRateLimited && sharedAltRelayRateLimited && !isExplicitUrl(u) && !this.hasConfiguredUnblocker()) || (Date.now() > specDeadlineMs && !isExplicitUrl(u))) {
                   releaseRelaySlot();
                   heldRelaySlot = false;
                 } else {
@@ -10090,14 +10131,33 @@ class UniversalApiCrawler {
                   let relayProvider = 'r.jina.ai';
 
                   const jinaHostBlocked = (jinaBlockedByHost.get(uHost) || 0) >= 2;
-                  if ((!relayRateLimited && !jinaHostBlocked) || isExplicitUrl(u)) {
+                  if ((!sharedRelayRateLimited && !jinaHostBlocked) || isExplicitUrl(u)) {
+                    const cooldownWait = sharedRelayCooldownUntil - Date.now();
+                    if (cooldownWait > 0 && cooldownWait <= 3000) {
+                      await new Promise((r) => setTimeout(r, Math.min(cooldownWait, isExplicitUrl(u) ? 2000 : 1200)));
+                    }
                     const relayUrl = `https://r.jina.ai/${u}`;
                     relayRes = await this.safeFetch(relayUrl, {
-                      timeout: isExplicitUrl(u) ? (isServerlessEnv ? 6500 : 8000) : (isServerlessEnv ? 4000 : 5000),
+                      timeout: isExplicitUrl(u) ? (isServerlessEnv ? 6500 : 8000) : (isServerlessEnv ? 4500 : 5500),
                       customHeaders: this.getRelayHeaders()
                     });
                     if (relayRes?.status === 429) {
-                      relayRateLimited = true;
+                      sharedRelay429Count++;
+                      sharedRelayCooldownUntil = Date.now() + 2000;
+                      await new Promise((r) => setTimeout(r, isExplicitUrl(u) ? 1400 : 900));
+                      relayRes = await this.safeFetch(relayUrl, {
+                        timeout: isExplicitUrl(u) ? 5500 : 4000,
+                        customHeaders: this.getRelayHeaders()
+                      });
+                      if (relayRes?.status === 429) {
+                        sharedRelay429Count++;
+                        sharedRelayCooldownUntil = Date.now() + 2500;
+                        if (sharedRelay429Count >= 5) {
+                          sharedRelayRateLimited = true;
+                        }
+                      }
+                    } else if (relayRes?.status === 200) {
+                      sharedRelay429Count = Math.max(0, sharedRelay429Count - 1);
                     }
                     lowerRelay = (relayRes?.text || '').toLowerCase();
                     isRelayBlocked = !relayRes?.ok || relayRes?.status !== 200 || !relayRes?.text || relayRes?.text.length < 500 ||
@@ -10118,7 +10178,7 @@ class UniversalApiCrawler {
                     }
 
                     // Cache-key slash variant check: relays (e.g. r.jina.ai) key /terms/terms-of-use vs /terms/terms-of-use/ separately
-                    if (isRelayBlocked && !relayRateLimited && !u.includes('?') && !/\.(?:html?|php|aspx?|jsp)$/i.test(u)) {
+                    if (isRelayBlocked && !sharedRelayRateLimited && (isExplicitUrl(u) || scoreCandidate(u) >= 150) && !u.includes('?') && !/\.(?:html?|php|aspx?|jsp)$/i.test(u)) {
                       const altSlashUrl = u.endsWith('/') ? u.replace(/\/+$/, '') : `${u}/`;
                       if (altSlashUrl && altSlashUrl !== u && /^https?:\/\/[^/]+\/.+/i.test(altSlashUrl)) {
                         try {
@@ -10126,7 +10186,11 @@ class UniversalApiCrawler {
                             timeout: isExplicitUrl(u) ? (isServerlessEnv ? 5500 : 6500) : (isServerlessEnv ? 3500 : 4500),
                             customHeaders: this.getRelayHeaders()
                           });
-                          if (altSlashRes?.status === 429) relayRateLimited = true;
+                          if (altSlashRes?.status === 429) {
+                            sharedRelay429Count++;
+                            sharedRelayCooldownUntil = Date.now() + 2000;
+                            if (sharedRelay429Count >= 5) sharedRelayRateLimited = true;
+                          }
                           const altSlashLower = (altSlashRes?.text || '').toLowerCase();
                           const altSlashBlocked = !altSlashRes?.ok || altSlashRes?.status !== 200 || !altSlashRes?.text || altSlashRes.text.length < 500 ||
                             altSlashLower.includes('target url returned error 403') ||
@@ -10150,7 +10214,7 @@ class UniversalApiCrawler {
                   // Universal auto-fallback with ?locale=en_US only if target returned 404 on regional portal
                   const is404Relay = lowerRelay.includes('error 404') || lowerRelay.includes('page not found') || lowerRelay.includes('we can’t find the page');
                   if (is404Relay) relayConfirmed404 = true;
-                  if (isRelayBlocked && is404Relay && !u.includes('locale=') && !u.includes('lang=')) {
+                  if (isRelayBlocked && is404Relay && !sharedRelayRateLimited && !u.includes('locale=') && !u.includes('lang=')) {
                     try {
                       const retryWithLocale = u.includes('?') ? `${u}&locale=en_US` : `${u}?locale=en_US`;
                       const retryRelayRes = await this.safeFetch(`https://r.jina.ai/${retryWithLocale}`, {
@@ -10169,15 +10233,18 @@ class UniversalApiCrawler {
                   }
 
                   // Secondary reader relay (markdown.new) when primary relay is blocked (403/Access Denied), rate-limited (429), or timed out
-                  // Never triggered on confirmed 404 responses or when host already hit genuine WAF blocks on markdown.new >= 4 times.
+                  // Never triggered on confirmed 404 responses, when markdown.new is returning 5xx, or when host hit WAF blocks >= 4 times.
                   const altHostBlocked = (altRelayBlockedByHost.get(uHost) || 0) >= 4;
-                  if (isRelayBlocked && !relayConfirmed404 && (!altRelayRateLimited || isExplicitUrl(u)) && (!altHostBlocked || isExplicitUrl(u))) {
+                  if (isRelayBlocked && !relayConfirmed404 && sharedAltRelayDownCount < 2 && (!sharedAltRelayRateLimited || isExplicitUrl(u)) && (!altHostBlocked || isExplicitUrl(u))) {
                     const altRes = await this.fetchViaAlternateRelay(
                       u,
-                      isExplicitUrl(u) ? (isServerlessEnv ? 7000 : 8500) : (isServerlessEnv ? 5500 : 6500)
+                      isExplicitUrl(u) ? (isServerlessEnv ? 7000 : 8500) : (isServerlessEnv ? 5000 : 6000)
                     );
                     if (altRes.status === 429) {
-                      altRelayRateLimited = true;
+                      sharedAltRelayRateLimited = true;
+                    }
+                    if (altRes.serverDown || altRes.status >= 500 || altRes.status === 0) {
+                      sharedAltRelayDownCount++;
                     }
                     if (!altRes.ok && uHost && (altRes.blocked || altRes.status === 403)) {
                       altRelayBlockedByHost.set(uHost, (altRelayBlockedByHost.get(uHost) || 0) + 1);
@@ -10440,11 +10507,11 @@ class UniversalApiCrawler {
 
       // 2. Parallel batched probes for conventional paths (sorted by priority score, deduplicated)
       const conventionCandidates = uniqueCandidates.filter(u => !isExplicitUrl(u)).sort((a, b) => scoreCandidate(b, docType) - scoreCandidate(a, docType));
-      const targetConventions = conventionCandidates.slice(0, 32);
+      const targetConventions = conventionCandidates.slice(0, 28);
       const batchSize = 8;
       let candidateBest = null;
       const specStartMs = Date.now();
-      const maxSpecBudgetMs = isServerlessEnv ? 14000 : 18000;
+      const maxSpecBudgetMs = isServerlessEnv ? 18000 : 22000;
       specDeadlineMs = specStartMs + maxSpecBudgetMs;
 
       for (let i = 0; i < targetConventions.length; i += batchSize) {
@@ -11759,7 +11826,9 @@ For legal notices, service questions, or administrative clarifications regarding
         discoveredScriptUrls: options.discoveredScriptUrls || new Set(),
         scriptContents: options.scriptContents || new Map(),
         skipHomeRelay: triedHomeRelay,
-        directOriginTimedOut: directTimedOut
+        directOriginTimedOut: directTimedOut,
+        skipPrivacy: Boolean(options.skipPrivacy),
+        skipTerms: Boolean(options.skipTerms)
       });
 
       return {
