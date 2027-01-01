@@ -23,6 +23,11 @@ import CrawlerAccuracyProofModal from '@/components/CrawlerAccuracyProofModal';
 import { getApiEndpointsBreakdown } from '@/lib/apiBreakdownHelper';
 import { getSubdomainsInventory, formatExactCount } from '@/lib/subdomainsHelper';
 import { saveAnalysisData } from '@/lib/storageHelper';
+import {
+  hasCompleteLiveLegalDocs,
+  hydrateLegalDocumentsClient,
+  applyLegalDocumentsToAnalysis
+} from '@/lib/legalClientHelper';
 
 export default function LandingPage() {
   const router = useRouter();
@@ -479,14 +484,38 @@ CREATE TABLE orders (
                 const rt = await retryRes.text();
                 const retryJson = JSON.parse(rt);
                 if (retryJson && retryJson.success) {
-                  return new Response(JSON.stringify(retryJson), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                  json = retryJson;
                 }
               } catch { }
             }
           }
         } catch { }
       }
-      return new Response(JSON.stringify(json), { status: res.status, headers: { 'Content-Type': 'application/json' } });
+
+      // Ensure live Privacy Policy & Terms of Service are hydrated BEFORE crawl finishes and values are displayed
+      const strategy = json?.data?.crawlerTelemetry?.discoveryStrategy || json?.telemetry?.discoveryStrategy || '';
+      const isRawApiTarget = strategy === 'direct_postman_collection' || strategy === 'live_api_endpoint';
+      if (json?.success && json?.data && !isRawApiTarget && !signal?.aborted) {
+        const currentLegal = json.data.legalDocuments || json.data.crawlerTelemetry?.legalDocuments || json.legalDocuments || null;
+        if (!hasCompleteLiveLegalDocs(currentLegal)) {
+          try {
+            const { legalDocuments: hydratedLegal } = await hydrateLegalDocumentsClient(
+              normalizedUrl,
+              currentLegal,
+              {
+                skipServerApi: Boolean(currentLegal && !currentLegal.timedOut),
+                browserTimeoutMs: 8500
+              }
+            );
+            if (hydratedLegal) {
+              json.data = applyLegalDocumentsToAnalysis(json.data, hydratedLegal);
+              json.legalDocuments = hydratedLegal;
+            }
+          } catch { }
+        }
+      }
+
+      return new Response(JSON.stringify(json), { status: json?.success ? 200 : res.status, headers: { 'Content-Type': 'application/json' } });
     }, (data) => {
       setAnalysisResult(data);
       fetchLocalHistory();
@@ -1794,7 +1823,11 @@ CREATE TABLE audit_logs (
 
                             {/* Discovered External Microservice Gateways if present */}
                             {(() => {
-                              const subSet = new Set((analysisResult.subdomains || []).map(s => String(s).toLowerCase().replace(/^www\./, '')));
+                              const subSet = new Set([
+                                ...(analysisResult.subdomains || []),
+                                ...(analysisResult.liveSubdomains || []),
+                                ...(analysisResult.historicalSubdomains || [])
+                              ].map(s => String(s).toLowerCase().replace(/^www\./, '')));
                               const externalGateways = (ts?.backend?.discoveredGateways || []).filter(g => {
                                 try {
                                   const h = new URL(g).hostname.toLowerCase().replace(/^www\./, '');
@@ -3036,6 +3069,15 @@ CREATE TABLE audit_logs (
         legalDocuments={analysisResult?.legalDocuments || analysisResult?.crawlerTelemetry?.legalDocuments}
         targetUrl={analysisResult?.targetUrl || analysisResult?.crawlerTelemetry?.targetUrl || (typeof analysisResult?.projectPath === 'string' && !analysisResult.projectPath.includes('\\') ? analysisResult.projectPath : null) || gitUrl || folderPath}
         initialTab={legalModalTab}
+        onLegalDocumentsUpdated={(updatedLegal) => {
+          if (!updatedLegal) return;
+          setAnalysisResult((prev) => {
+            if (!prev) return prev;
+            const next = applyLegalDocumentsToAnalysis(prev, updatedLegal);
+            saveAnalysisData(next).catch(() => {});
+            return next;
+          });
+        }}
       />
 
       {/* Crawler Accuracy & Trustworthiness Proof Modal */}

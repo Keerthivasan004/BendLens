@@ -278,6 +278,12 @@ export function getApiEndpointsBreakdown(analysisData, groupBy = 'auto') {
   if (Array.isArray(analysisData.subdomains)) {
     analysisData.subdomains.forEach(s => s && distinctSubdomains.add(canonicalizeSubdomain(s)));
   }
+  if (Array.isArray(analysisData.liveSubdomains)) {
+    analysisData.liveSubdomains.forEach(s => s && distinctSubdomains.add(canonicalizeSubdomain(s)));
+  }
+  if (Array.isArray(analysisData.historicalSubdomains)) {
+    analysisData.historicalSubdomains.forEach(s => s && distinctSubdomains.add(canonicalizeSubdomain(s)));
+  }
   if (Array.isArray(analysisData.crawlerTelemetry?.backendDomains)) {
     analysisData.crawlerTelemetry.backendDomains.forEach(d => {
       try { distinctSubdomains.add(canonicalizeSubdomain(new URL(d).hostname)); } catch {}

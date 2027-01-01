@@ -250,7 +250,7 @@ function enrichEndpoint(ep, tables, tableLookup) {
   };
 }
 
-export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false, onSelectForImpact }) {
+export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false, isSyncingLegal = false, onLegalDocumentsUpdated = null, onSelectForImpact }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTableFilter, setSelectedTableFilter] = useState('ALL');
   const [methodFilter, setMethodFilter] = useState('ALL');
@@ -641,13 +641,13 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
     return map;
   }, [allEnrichedEndpoints]);
 
-  // Pre-sorted subdomains list in 1ms instead of 180M iterations
+  // Pre-sorted subdomains list in ~20ms even at 170k+ subdomains
   const sortedSubdomains = useMemo(() => {
     return [...distinctSubdomains].sort((a, b) => {
       const countA = subdomainEndpointCounts.get(a) || 0;
       const countB = subdomainEndpointCounts.get(b) || 0;
       if (countB !== countA) return countB - countA;
-      return a.localeCompare(b);
+      return a < b ? -1 : a > b ? 1 : 0;
     });
   }, [distinctSubdomains, subdomainEndpointCounts]);
 
@@ -1741,7 +1741,11 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
                           <span className="text-[9px] px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/30 text-amber-400 font-mono">+{policiesCount} Policies</span>
                         )}
                         {!hasAny && (
-                          <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/10 border border-amber-500/20 text-amber-500 font-mono">None</span>
+                          isSyncingLegal ? (
+                            <span className="text-[9px] px-1 py-0.2 rounded bg-brand/10 border border-brand/25 text-brand font-mono animate-pulse">Syncing...</span>
+                          ) : (
+                            <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/10 border border-amber-500/20 text-amber-500 font-mono">None</span>
+                          )
                         )}
                       </button>
                     );
@@ -4054,6 +4058,7 @@ export default function DeveloperView({ data, rawAnalysisData, isUrlScan = false
         legalDocuments={effectiveLegalDocuments}
         targetUrl={effectiveTargetUrl}
         initialTab={legalModalTab}
+        onLegalDocumentsUpdated={onLegalDocumentsUpdated}
       />
 
       {/* Crawler Accuracy & Trustworthiness Proof Modal */}

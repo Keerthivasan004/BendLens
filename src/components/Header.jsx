@@ -24,6 +24,8 @@ export default function Header({
   onLoadSample,
   onExport,
   isLoading,
+  isSyncingLegal = false,
+  onLegalDocumentsUpdated = null,
   analysisData,
   currentPath,
   setCurrentPath,
@@ -380,7 +382,11 @@ export default function Header({
                         <span className="text-[9px] px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/30 text-amber-400 font-mono">+{policiesCount} Policies</span>
                       )}
                       {!hasAny && (
-                        <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/10 border border-amber-500/20 text-amber-500 font-mono">None</span>
+                        isSyncingLegal ? (
+                          <span className="text-[9px] px-1 py-0.2 rounded bg-brand/10 border border-brand/25 text-brand font-mono animate-pulse">Syncing...</span>
+                        ) : (
+                          <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/10 border border-amber-500/20 text-amber-500 font-mono">None</span>
+                        )
                       )}
                     </button>
                   );
@@ -449,6 +455,7 @@ export default function Header({
           analysisData?.projectName
         }
         initialTab={legalModalTab}
+        onLegalDocumentsUpdated={onLegalDocumentsUpdated}
       />
 
       {/* Crawler Accuracy & Trustworthiness Proof Modal */}

@@ -3,6 +3,7 @@ import ProjectAnalyzer from '@/lib/analyzer';
 import ApiSpecSynthesizer from '@/lib/apiSpecSynthesizer';
 import UniversalApiCrawler from '@/lib/universalApiCrawler';
 import { getAdmZip } from '@/lib/safeAdmZip';
+import { safeResponseJson, finalizeCrawlResultPayload, buildCompressedJsonResponse } from '@/lib/apiResponseHelper';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
@@ -11,26 +12,6 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
 
 const HISTORY_FILE = path.join(os.tmpdir(), '.bendlens_history.json');
-
-function safeResponseJson(data) {
-  const ancestors = [];
-  try {
-    return JSON.parse(JSON.stringify(data, function (key, value) {
-      if (typeof value === 'object' && value !== null) {
-        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
-          ancestors.pop();
-        }
-        if (ancestors.includes(value)) {
-          return undefined;
-        }
-        ancestors.push(value);
-      }
-      return value;
-    }));
-  } catch {
-    return data;
-  }
-}
 
 function compactLegalDocs(ld) {
   if (!ld) return null;
@@ -169,12 +150,12 @@ export async function POST(request) {
         result.targetUrl = targetFetchUrl;
         result.openApiSpec = crawlResult.openApiSpec;
         result.crawlerTelemetry = crawlResult.telemetry;
-        result.subdomains = crawlResult.telemetry?.subdomains || crawlResult.subdomains || result.subdomains || [];
+        result.subdomains = (crawlResult.telemetry?.subdomains?.length ? crawlResult.telemetry.subdomains : null) || crawlResult.subdomains || result.subdomains || [];
         result.liveSubdomains = crawlResult.telemetry?.liveSubdomains || crawlResult.liveSubdomains || [];
         result.historicalSubdomains = crawlResult.telemetry?.historicalSubdomains || crawlResult.historicalSubdomains || [];
         result.subdomainStatusMap = crawlResult.telemetry?.subdomainStatusMap || crawlResult.subdomainStatusMap || {};
         result.subdomainCounts = crawlResult.telemetry?.subdomainCounts || {
-          total: result.subdomains.length,
+          total: result.liveSubdomains.length + result.historicalSubdomains.length || result.subdomains.length,
           live: result.liveSubdomains.length,
           historical: result.historicalSubdomains.length
         };
@@ -218,70 +199,17 @@ export async function POST(request) {
           result.code.endpoints = derived;
           if (result.code.stats) result.code.stats.totalEndpoints = derived.length;
         }
-        if (result.openApiSpec?.paths && Object.keys(result.openApiSpec.paths).length > 500) {
-          const compactedPaths = {};
-          for (const [p, methodsObj] of Object.entries(result.openApiSpec.paths)) {
-            if (!methodsObj || typeof methodsObj !== 'object') continue;
-            compactedPaths[p] = {};
-            for (const [m, op] of Object.entries(methodsObj)) {
-              if (typeof op === 'object' && op !== null) {
-                compactedPaths[p][m] = {
-                  summary: op.summary || op.description || '',
-                  'x-subdomain': op['x-subdomain'] || null,
-                  'x-discovery-scope': op['x-discovery-scope'] || undefined
-                };
-              } else {
-                compactedPaths[p][m] = op;
-              }
-            }
-          }
-          result.openApiSpec = {
-            ...result.openApiSpec,
-            paths: compactedPaths
-          };
-        }
-
-        // Avoid duplicating multi-megabyte endpoints arrays across telemetry and personas
-        if (result.crawlerTelemetry) {
-          delete result.crawlerTelemetry.endpoints;
-        }
-        if (crawlResult.telemetry) {
-          delete crawlResult.telemetry.endpoints;
-        }
-        if (result.code?.endpoints) {
-          result.endpoints = result.code.endpoints;
-        }
         if (!crawlResult.sqlSchema) {
           result.schema = { tables: [], relationships: [] };
         }
-
-        const compactedLegal = compactLegalDocs(result.legalDocuments);
-        if (result.personas?.developer) {
-          result.personas.developer.techStack = result.techStack;
-          result.personas.developer.cloudProvider = result.cloudProvider;
-          result.personas.developer.legalDocuments = compactedLegal;
-          result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
-        }
-        if (result.personas?.manager) {
-          result.personas.manager.techStack = result.techStack;
-          result.personas.manager.cloudProvider = result.cloudProvider;
-          result.personas.manager.legalDocuments = compactedLegal;
-        }
-        if (result.personas?.business) {
-          result.personas.business.techStack = result.techStack;
-          result.personas.business.cloudProvider = result.cloudProvider;
-          result.personas.business.legalDocuments = compactedLegal;
-        }
+        finalizeCrawlResultPayload(result, crawlResult, compactLegalDocs);
 
         saveToHistory(result);
 
-        return NextResponse.json(safeResponseJson({
+        return buildCompressedJsonResponse(request, {
           success: true,
-          data: result,
-          telemetry: crawlResult.telemetry,
-          techStack: result.techStack,
-          cloudProvider: result.cloudProvider
-        }));
+          data: result
+        });
       }
     }
 
@@ -387,7 +315,7 @@ export async function POST(request) {
                   const concurrency = (typeof body.concurrency === 'number' && body.concurrency > 0) ? body.concurrency : 32;
                   const crawlResult = await UniversalApiCrawler.crawl(targetFetchUrl, { maxChunks, concurrency, crawlDepth, preloadedHtml: body.preloadedHtml });
                   if (crawlResult && crawlResult.telemetry?.crawlStatus === 'success' && crawlResult.openApiSpec) {
-                    fs.writeFileSync(path.join(cloneDir, 'openapi.json'), JSON.stringify(crawlResult.openApiSpec, null, 2), 'utf-8');
+                    fs.writeFileSync(path.join(cloneDir, 'openapi.json'), JSON.stringify(crawlResult.openApiSpec), 'utf-8');
                     if (crawlResult.sqlSchema) {
                       fs.writeFileSync(path.join(cloneDir, 'schema.sql'), crawlResult.sqlSchema, 'utf-8');
                     }
@@ -397,12 +325,12 @@ export async function POST(request) {
                     result.targetUrl = targetFetchUrl;
                     result.openApiSpec = crawlResult.openApiSpec;
                     result.crawlerTelemetry = crawlResult.telemetry;
-                    result.subdomains = crawlResult.telemetry?.subdomains || crawlResult.subdomains || result.subdomains || [];
+                    result.subdomains = (crawlResult.telemetry?.subdomains?.length ? crawlResult.telemetry.subdomains : null) || crawlResult.subdomains || result.subdomains || [];
         result.liveSubdomains = crawlResult.telemetry?.liveSubdomains || crawlResult.liveSubdomains || [];
         result.historicalSubdomains = crawlResult.telemetry?.historicalSubdomains || crawlResult.historicalSubdomains || [];
         result.subdomainStatusMap = crawlResult.telemetry?.subdomainStatusMap || crawlResult.subdomainStatusMap || {};
         result.subdomainCounts = crawlResult.telemetry?.subdomainCounts || {
-          total: result.subdomains.length,
+          total: result.liveSubdomains.length + result.historicalSubdomains.length || result.subdomains.length,
           live: result.liveSubdomains.length,
           historical: result.historicalSubdomains.length
         };
@@ -446,65 +374,15 @@ export async function POST(request) {
                       result.code.endpoints = derived;
                       if (result.code.stats) result.code.stats.totalEndpoints = derived.length;
                     }
-                    if (result.openApiSpec?.paths && Object.keys(result.openApiSpec.paths).length > 500) {
-                      const compactedPaths = {};
-                      for (const [p, methodsObj] of Object.entries(result.openApiSpec.paths)) {
-                        if (!methodsObj || typeof methodsObj !== 'object') continue;
-                        compactedPaths[p] = {};
-                        for (const [m, op] of Object.entries(methodsObj)) {
-                          if (typeof op === 'object' && op !== null) {
-                            compactedPaths[p][m] = {
-                              summary: op.summary || op.description || '',
-                              'x-subdomain': op['x-subdomain'] || null,
-                              'x-discovery-scope': op['x-discovery-scope'] || undefined
-                            };
-                          } else {
-                            compactedPaths[p][m] = op;
-                          }
-                        }
-                      }
-                      result.openApiSpec = {
-                        ...result.openApiSpec,
-                        paths: compactedPaths
-                      };
-                    }
-                    if (result.crawlerTelemetry) {
-                      delete result.crawlerTelemetry.endpoints;
-                    }
-                    if (crawlResult.telemetry) {
-                      delete crawlResult.telemetry.endpoints;
-                    }
-                    if (result.code?.endpoints) {
-                      result.endpoints = result.code.endpoints;
-                    }
                     if (!crawlResult.sqlSchema) {
                       result.schema = { tables: [], relationships: [] };
                     }
-                    const compactedLegal = compactLegalDocs(result.legalDocuments);
-                    if (result.personas?.developer) {
-                      result.personas.developer.techStack = result.techStack;
-                      result.personas.developer.cloudProvider = result.cloudProvider;
-                      result.personas.developer.legalDocuments = compactedLegal;
-                      result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
-                    }
-                    if (result.personas?.manager) {
-                      result.personas.manager.techStack = result.techStack;
-                      result.personas.manager.cloudProvider = result.cloudProvider;
-                      result.personas.manager.legalDocuments = compactedLegal;
-                    }
-                    if (result.personas?.business) {
-                      result.personas.business.techStack = result.techStack;
-                      result.personas.business.cloudProvider = result.cloudProvider;
-                      result.personas.business.legalDocuments = compactedLegal;
-                    }
+                    finalizeCrawlResultPayload(result, crawlResult, compactLegalDocs);
                     saveToHistory(result);
-                    return NextResponse.json(safeResponseJson({
+                    return buildCompressedJsonResponse(request, {
                       success: true,
-                      data: result,
-                      telemetry: crawlResult.telemetry,
-                      techStack: result.techStack,
-                      cloudProvider: result.cloudProvider
-                    }));
+                      data: result
+                    });
                   }
                 } catch (crawlErr) {
                   console.warn('Universal web crawler error:', crawlErr.message);
@@ -841,7 +719,7 @@ export async function POST(request) {
         }
       }
       if (crawlResult && crawlResult.telemetry?.crawlStatus === 'success') {
-        fs.writeFileSync(path.join(cloneDir, 'openapi.json'), JSON.stringify(crawlResult.openApiSpec, null, 2), 'utf-8');
+        fs.writeFileSync(path.join(cloneDir, 'openapi.json'), JSON.stringify(crawlResult.openApiSpec), 'utf-8');
         if (crawlResult.sqlSchema) {
           fs.writeFileSync(path.join(cloneDir, 'schema.sql'), crawlResult.sqlSchema, 'utf-8');
         }
@@ -853,12 +731,12 @@ export async function POST(request) {
         result.openApiSpec = crawlResult.openApiSpec;
         result.legalDocuments = crawlResult.legalDocuments || crawlResult.telemetry?.legalDocuments || null;
         result.crawlerTelemetry = crawlResult.telemetry;
-        result.subdomains = crawlResult.telemetry?.subdomains || crawlResult.subdomains || result.subdomains || [];
+        result.subdomains = (crawlResult.telemetry?.subdomains?.length ? crawlResult.telemetry.subdomains : null) || crawlResult.subdomains || result.subdomains || [];
         result.liveSubdomains = crawlResult.telemetry?.liveSubdomains || crawlResult.liveSubdomains || [];
         result.historicalSubdomains = crawlResult.telemetry?.historicalSubdomains || crawlResult.historicalSubdomains || [];
         result.subdomainStatusMap = crawlResult.telemetry?.subdomainStatusMap || crawlResult.subdomainStatusMap || {};
         result.subdomainCounts = crawlResult.telemetry?.subdomainCounts || {
-          total: result.subdomains.length,
+          total: result.liveSubdomains.length + result.historicalSubdomains.length || result.subdomains.length,
           live: result.liveSubdomains.length,
           historical: result.historicalSubdomains.length
         };
@@ -872,31 +750,12 @@ export async function POST(request) {
         if (!crawlResult.sqlSchema) {
           result.schema = { tables: [], relationships: [] };
         }
-        const compactedLegal = compactLegalDocs(result.legalDocuments);
-        if (result.personas?.developer) {
-          result.personas.developer.techStack = result.techStack;
-          result.personas.developer.cloudProvider = result.cloudProvider;
-          result.personas.developer.legalDocuments = compactedLegal;
-          result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
-        }
-        if (result.personas?.manager) {
-          result.personas.manager.techStack = result.techStack;
-          result.personas.manager.cloudProvider = result.cloudProvider;
-          result.personas.manager.legalDocuments = compactedLegal;
-        }
-        if (result.personas?.business) {
-          result.personas.business.techStack = result.techStack;
-          result.personas.business.cloudProvider = result.cloudProvider;
-          result.personas.business.legalDocuments = compactedLegal;
-        }
+        finalizeCrawlResultPayload(result, crawlResult, compactLegalDocs);
         saveToHistory(result);
-        return NextResponse.json(safeResponseJson({
+        return buildCompressedJsonResponse(request, {
           success: true,
-          data: result,
-          telemetry: crawlResult.telemetry,
-          techStack: result.techStack,
-          cloudProvider: result.cloudProvider
-        }));
+          data: result
+        });
       }
       if (crawlResult?.telemetry?.error) {
         lastError = crawlResult.telemetry.error;

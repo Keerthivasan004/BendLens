@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import ProjectAnalyzer from '@/lib/analyzer';
 import { getSampleProjectPath } from '@/lib/appPaths';
+import { safeResponseJson, finalizeCrawlResultPayload, buildCompressedJsonResponse } from '@/lib/apiResponseHelper';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -10,26 +11,6 @@ export const maxDuration = 120;
 export const revalidate = 0;
 
 const HISTORY_FILE = path.join(os.tmpdir(), '.bendlens_history.json');
-
-function safeResponseJson(data) {
-  const ancestors = [];
-  try {
-    return JSON.parse(JSON.stringify(data, function (key, value) {
-      if (typeof value === 'object' && value !== null) {
-        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
-          ancestors.pop();
-        }
-        if (ancestors.includes(value)) {
-          return undefined;
-        }
-        ancestors.push(value);
-      }
-      return value;
-    }));
-  } catch {
-    return data;
-  }
-}
 
 function saveToHistory(result) {
   try {
@@ -92,7 +73,7 @@ export async function POST(request) {
 
       try {
         if (crawlResult.openApiSpec) {
-          fs.writeFileSync(path.join(cloneDir, 'openapi.json'), JSON.stringify(crawlResult.openApiSpec, null, 2), 'utf-8');
+          fs.writeFileSync(path.join(cloneDir, 'openapi.json'), JSON.stringify(crawlResult.openApiSpec), 'utf-8');
         }
         if (crawlResult.sqlSchema) {
           fs.writeFileSync(path.join(cloneDir, 'schema.sql'), crawlResult.sqlSchema, 'utf-8');
@@ -104,12 +85,12 @@ export async function POST(request) {
         result.targetUrl = targetPath;
         result.openApiSpec = crawlResult.openApiSpec;
         result.crawlerTelemetry = crawlResult.telemetry;
-        result.subdomains = crawlResult.telemetry?.subdomains || crawlResult.subdomains || result.subdomains || [];
+        result.subdomains = (crawlResult.telemetry?.subdomains?.length ? crawlResult.telemetry.subdomains : null) || crawlResult.subdomains || result.subdomains || [];
         result.liveSubdomains = crawlResult.telemetry?.liveSubdomains || crawlResult.liveSubdomains || [];
         result.historicalSubdomains = crawlResult.telemetry?.historicalSubdomains || crawlResult.historicalSubdomains || [];
         result.subdomainStatusMap = crawlResult.telemetry?.subdomainStatusMap || crawlResult.subdomainStatusMap || {};
         result.subdomainCounts = crawlResult.telemetry?.subdomainCounts || {
-          total: result.subdomains.length,
+          total: result.liveSubdomains.length + result.historicalSubdomains.length || result.subdomains.length,
           live: result.liveSubdomains.length,
           historical: result.historicalSubdomains.length
         };
@@ -125,34 +106,14 @@ export async function POST(request) {
         if (!crawlResult.sqlSchema) {
           result.schema = { tables: [], relationships: [] };
         }
-        if (result.personas?.developer) {
-          result.personas.developer.techStack = result.techStack;
-          result.personas.developer.cloudProvider = result.cloudProvider;
-          result.personas.developer.legalDocuments = result.legalDocuments;
-          result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
-        }
-        if (result.personas?.manager) {
-          result.personas.manager.techStack = result.techStack;
-          result.personas.manager.cloudProvider = result.cloudProvider;
-          result.personas.manager.legalDocuments = result.legalDocuments;
-        }
-        if (result.personas?.business) {
-          result.personas.business.techStack = result.techStack;
-          result.personas.business.cloudProvider = result.cloudProvider;
-          result.personas.business.legalDocuments = result.legalDocuments;
-        }
+        finalizeCrawlResultPayload(result, crawlResult);
         saveToHistory(result);
 
-        return NextResponse.json(
-          safeResponseJson({
-            success: true,
-            data: result,
-            telemetry: crawlResult.telemetry,
-            techStack: result.techStack,
-            cloudProvider: result.cloudProvider,
-            legalDocuments: result.legalDocuments
-          }),
-          { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+        return buildCompressedJsonResponse(
+          request,
+          { success: true, data: result },
+          200,
+          { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
         );
       } finally {
         try {

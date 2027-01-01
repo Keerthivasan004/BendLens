@@ -1958,13 +1958,20 @@ class UniversalApiCrawler {
                 backendDomains: new Set([origin]),
                 frameworksDetected: new Set(['Swagger/OpenAPI UI'])
               });
+              let swaggerLegalDocs = { hasLegalDocuments: false, privacyPolicy: null, termsOfService: null };
+              try {
+                if (pLegalDocuments) {
+                  const leg = await Promise.race([pLegalDocuments, new Promise(r => setTimeout(() => r(null), 4000))]);
+                  if (leg) swaggerLegalDocs = leg;
+                }
+              } catch { }
               return {
                 projectName: parsed.info?.title || projectName,
                 openApiSpec: parsed,
                 sqlSchema: '',
                 techStack,
                 cloudProvider: techStack.cloudProvider,
-                legalDocuments: { hasLegalDocuments: false, privacyPolicy: null, termsOfService: null },
+                legalDocuments: swaggerLegalDocs,
                 telemetry: {
                   targetUrl,
                   crawlDurationMs: Date.now() - startTime,
@@ -1975,7 +1982,7 @@ class UniversalApiCrawler {
                   normalCrawlCount: epCount,
                   deepCrawlCount: epCount,
                   lazyLoadedEndpointsCount: 0,
-                  legalDocuments: { hasLegalDocuments: false, privacyPolicy: null, termsOfService: null },
+                  legalDocuments: swaggerLegalDocs,
                   crawlDepth: {
                     mode: crawlDepth,
                     normal: { endpointsCount: epCount, chunksCount: 1 },
@@ -2396,10 +2403,52 @@ class UniversalApiCrawler {
       // -----------------------------------------------------------------------
       // PHASE 1: Normal Crawl (Traverse standard application chunk perimeter)
       // -----------------------------------------------------------------------
-      const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
-      const maxNormalChunks = maxChunks;
-      const chunkTimeout = isServerless ? 4000 : 4500;
-      const chunkWorkerConcurrency = isServerless ? Math.min(concurrency, 36) : Math.min(concurrency, 28);
+      const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || profile.isServerless);
+      let maxNormalChunks = maxChunks;
+      const chunkTimeout = isServerless ? 3500 : 4000;
+      const chunkWorkerConcurrency = Math.min(Math.max(concurrency, 48), 60);
+      const chunkPrefixStats = new Map();
+      let cmsClientLibHits = 0;
+
+      const getChunkPrefix = (u) => {
+        try {
+          const uo = new URL(u);
+          const segs = uo.pathname.split('/').filter(Boolean);
+          return `${uo.origin}/${segs.slice(0, 2).join('/')}`;
+        } catch {
+          return '';
+        }
+      };
+      const isPrefixBroken = (u) => {
+        const p = getChunkPrefix(u);
+        if (!p) return false;
+        const st = chunkPrefixStats.get(p);
+        return Boolean(st && st.hits404 >= 6 && st.hits200 === 0);
+      };
+      const recordChunkStatus = (u, status) => {
+        const p = getChunkPrefix(u);
+        if (!p) return;
+        let st = chunkPrefixStats.get(p);
+        if (!st) {
+          st = { hits200: 0, hits404: 0 };
+          chunkPrefixStats.set(p, st);
+        }
+        if (status >= 200 && status < 400) st.hits200++;
+        else if (status === 404) st.hits404++;
+      };
+      const isCmsOrVendorScript = (u) => /\/etc\.clientlibs\/|\/wp-content\/|\/wp-includes\/|(?:^|\/)(?:jquery|bootstrap|swiper|vidyard|wcp-consent|oneds|uhf|analytics-web)[^/]*\.js/i.test(u || '');
+      const hasSpaFramework = () => frameworksDetected.has('Next.js') || frameworksDetected.has('React') || frameworksDetected.has('Vite') || frameworksDetected.has('Angular') || frameworksDetected.has('Nuxt') || frameworksDetected.has('SvelteKit') || frameworksDetected.has('Remix') || frameworksDetected.has('Astro') || frameworksDetected.has('Flutter Web');
+      const resolveChunkTarget = (rawChunk, parentUrl) => {
+        const chunkOrigin = (() => { try { return new URL(parentUrl).origin; } catch { return origin; } })();
+        const nextIdx = parentUrl.indexOf('/_next/');
+        if (rawChunk.startsWith('static/chunks/') && nextIdx !== -1) {
+          return new URL(rawChunk, parentUrl.slice(0, nextIdx + '/_next/'.length)).href;
+        }
+        const chunkBase = (!rawChunk.startsWith('./') && !rawChunk.startsWith('../') && rawChunk.includes('/'))
+          ? (parentUrl.startsWith(docBaseUrl) ? docBaseUrl : chunkOrigin)
+          : parentUrl;
+        return new URL(rawChunk, chunkBase).href;
+      };
 
       // Continuous sliding worker pool: eliminates lockstep batch straggler stalls when crawling 100-1000+ JS chunks
       const runSlidingChunkPool = (queue, maxWorkers, shouldContinue, handleItem) => new Promise((resolve) => {
@@ -2440,16 +2489,23 @@ class UniversalApiCrawler {
       await runSlidingChunkPool(
         normalQueue,
         chunkWorkerConcurrency,
-        () => visitedUrls.size < maxNormalChunks && (Date.now() - startTime < maxCrawlTimeMs * (isServerless ? 0.65 : 0.5)),
+        () => visitedUrls.size < maxNormalChunks && (Date.now() - startTime < maxCrawlTimeMs * (isServerless ? 0.50 : 0.42)),
         async (url) => {
-          if (visitedUrls.has(url)) return;
+          if (visitedUrls.has(url) || isPrefixBroken(url)) return;
           visitedUrls.add(url);
+          if (/\/etc\.clientlibs\/|\/wp-content\/|\/wp-includes\//i.test(url)) {
+            cmsClientLibHits++;
+            if (cmsClientLibHits >= 10 && !hasSpaFramework()) {
+              maxNormalChunks = Math.min(maxNormalChunks, isServerless ? 220 : 320);
+            }
+          }
 
           let scriptRes = await this.safeFetch(url, { timeout: chunkTimeout, customHeaders, context: 'script', origin });
-          if (!scriptRes.ok && (scriptRes.status === 0 || scriptRes.status === 429 || scriptRes.status >= 500)) {
+          if (!scriptRes.ok && (scriptRes.status === 429 || scriptRes.status >= 500 || (scriptRes.status === 0 && visitedUrls.size < 15))) {
             await new Promise(r => setTimeout(r, 120));
-            scriptRes = await this.safeFetch(url, { timeout: isServerless ? 3500 : 4000, customHeaders, context: 'script', origin });
+            scriptRes = await this.safeFetch(url, { timeout: isServerless ? 3000 : 3500, customHeaders, context: 'script', origin });
           }
+          recordChunkStatus(url, scriptRes.status);
           if (!scriptRes.ok) return;
           const code = scriptRes.text;
           scriptContents.set(url, code);
@@ -2467,71 +2523,70 @@ class UniversalApiCrawler {
             }
           }
 
-          // Standard chunk discovery (resolved against script URL / origin) -> enqueued for Normal Crawl
-          for (const pattern of chunkPatterns) {
-            pattern.lastIndex = 0;
-            let cm;
-            while ((cm = pattern.exec(code)) !== null) {
-              const rawChunk = cm[1] || cm[0];
-              if (rawChunk && !rawChunk.includes('node_modules')) {
-                try {
-                  const chunkOrigin = (function () { try { return new URL(url).origin; } catch { return origin; } })();
-                  const chunkBase = (!rawChunk.startsWith('./') && !rawChunk.startsWith('../') && rawChunk.includes('/'))
-                    ? (url.startsWith(docBaseUrl) ? docBaseUrl : chunkOrigin)
-                    : url;
-                  const resolvedChunkUrl = new URL(rawChunk, chunkBase).href;
-                  if (!visitedUrls.has(resolvedChunkUrl) && !enqueuedChunkUrls.has(resolvedChunkUrl)) {
-                    enqueuedChunkUrls.add(resolvedChunkUrl);
-                    if (isPriorityChunkUrl(resolvedChunkUrl)) {
-                      normalQueue.unshift(resolvedChunkUrl);
-                    } else {
-                      normalQueue.push(resolvedChunkUrl);
+          const skipVendorSubScan = isCmsOrVendorScript(url);
+          if (!skipVendorSubScan) {
+            // Standard chunk discovery (resolved against script URL / origin) -> enqueued for Normal Crawl
+            for (const pattern of chunkPatterns) {
+              pattern.lastIndex = 0;
+              let cm;
+              while ((cm = pattern.exec(code)) !== null) {
+                const rawChunk = cm[1] || cm[0];
+                if (rawChunk && !rawChunk.includes('node_modules')) {
+                  try {
+                    const resolvedChunkUrl = resolveChunkTarget(rawChunk, url);
+                    if (!visitedUrls.has(resolvedChunkUrl) && !enqueuedChunkUrls.has(resolvedChunkUrl) && !isPrefixBroken(resolvedChunkUrl)) {
+                      enqueuedChunkUrls.add(resolvedChunkUrl);
+                      if (isPriorityChunkUrl(resolvedChunkUrl)) {
+                        normalQueue.unshift(resolvedChunkUrl);
+                      } else {
+                        normalQueue.push(resolvedChunkUrl);
+                      }
                     }
-                  }
-                } catch { }
-              }
-            }
-          }
-
-          // Angular / Webpack runtime lazy chunk map extraction (e.g. ({0:"common"}[e]||e)+"-es2015."+{0:"hash",2:"hash"}[e]+".js")
-          if (code.includes('.js') && (code.includes('ChunkLoadError') || code.includes('__webpack_require__') || code.includes('-es2015.'))) {
-            const wpChunks = this.extractWebpackLazyChunkUrls(code, url);
-            for (const wpUrl of wpChunks) {
-              if (!visitedUrls.has(wpUrl) && !enqueuedChunkUrls.has(wpUrl)) {
-                enqueuedChunkUrls.add(wpUrl);
-                if (isNormalOnly) {
-                  normalQueue.push(wpUrl);
-                } else {
-                  deepQueue.push(wpUrl);
+                  } catch { }
                 }
               }
             }
-          }
 
-          // If deep crawl is enabled, also discover deep role chunks for Phase 2
-          if (!isNormalOnly) {
-            deepTablePattern.lastIndex = 0;
-            let dtm;
-            while ((dtm = deepTablePattern.exec(code)) !== null) {
-              const rawChunk = dtm[1];
-              if (rawChunk && !rawChunk.includes('node_modules')) {
-                try {
-                  const chunkOrigin = (function () { try { return new URL(url).origin; } catch { return origin; } })();
-                  let deepUrl = null;
-                  if (url.includes('/assets/')) {
-                    deepUrl = new URL('/assets/' + rawChunk.replace(/^\.\//, ''), chunkOrigin).href;
+            // Angular / Webpack runtime lazy chunk map extraction (e.g. ({0:"common"}[e]||e)+"-es2015."+{0:"hash",2:"hash"}[e]+".js")
+            if (code.includes('.js') && (code.includes('ChunkLoadError') || code.includes('__webpack_require__') || code.includes('-es2015.'))) {
+              const wpChunks = this.extractWebpackLazyChunkUrls(code, url);
+              for (const wpUrl of wpChunks) {
+                if (!visitedUrls.has(wpUrl) && !enqueuedChunkUrls.has(wpUrl)) {
+                  enqueuedChunkUrls.add(wpUrl);
+                  if (isNormalOnly) {
+                    normalQueue.push(wpUrl);
                   } else {
-                    deepUrl = new URL(rawChunk, url).href;
+                    deepQueue.push(wpUrl);
                   }
-                  if (deepUrl && !visitedUrls.has(deepUrl) && !enqueuedChunkUrls.has(deepUrl)) {
-                    enqueuedChunkUrls.add(deepUrl);
-                    if (isPriorityChunkUrl(deepUrl)) {
-                      deepQueue.unshift(deepUrl);
+                }
+              }
+            }
+
+            // If deep crawl is enabled, also discover deep role chunks for Phase 2
+            if (!isNormalOnly) {
+              deepTablePattern.lastIndex = 0;
+              let dtm;
+              while ((dtm = deepTablePattern.exec(code)) !== null) {
+                const rawChunk = dtm[1];
+                if (rawChunk && !rawChunk.includes('node_modules')) {
+                  try {
+                    const chunkOrigin = (function () { try { return new URL(url).origin; } catch { return origin; } })();
+                    let deepUrl = null;
+                    if (url.includes('/assets/')) {
+                      deepUrl = new URL('/assets/' + rawChunk.replace(/^\.\//, ''), chunkOrigin).href;
                     } else {
-                      deepQueue.push(deepUrl);
+                      deepUrl = new URL(rawChunk, url).href;
                     }
-                  }
-                } catch { }
+                    if (deepUrl && !visitedUrls.has(deepUrl) && !enqueuedChunkUrls.has(deepUrl) && !isPrefixBroken(deepUrl)) {
+                      enqueuedChunkUrls.add(deepUrl);
+                      if (isPriorityChunkUrl(deepUrl)) {
+                        deepQueue.unshift(deepUrl);
+                      } else {
+                        deepQueue.push(deepUrl);
+                      }
+                    }
+                  } catch { }
+                }
               }
             }
           }
@@ -2618,14 +2673,236 @@ class UniversalApiCrawler {
         }
       }
 
-      // Await concurrent Subdomain Perimeter Discovery to enrich microservices & external gateways
+      const origApex = this.getApexDomain(hostname);
+      const portalPriority = ['app.', 'portal.', 'dashboard.', 'console.', 'platform.', 'studio.', 'admin.', 'developer.', 'developers.', 'trust.'];
+      const probedPortalOrigins = new Set();
+      const getAppPortalOrigins = () => Array.from(backendDomains)
+        .filter(d => {
+          try {
+            const u = new URL(d);
+            const uHost = u.hostname.toLowerCase();
+            const uCan = SubdomainScanner.canonicalize(uHost);
+            if (historicalSubdomainsSet.has(uCan) && !liveSubdomainsSet.has(uCan)) return false;
+            if (/^\d{2,}-/i.test(uHost) || /\.(?:infra|ivr|cos|dog|gcc|mediapaas|internal|corp)\./i.test(uHost) || uHost.split('.').length >= 5) return false;
+            const uApex = this.getApexDomain(uHost);
+            return uApex === origApex && uHost !== hostname && portalPriority.some(p => uHost.startsWith(p));
+          } catch { return false; }
+        })
+        .sort((a, b) => {
+          try {
+            const ha = new URL(a).hostname.toLowerCase();
+            const hb = new URL(b).hostname.toLowerCase();
+            const ia = portalPriority.findIndex(p => ha.startsWith(p));
+            const ib = portalPriority.findIndex(p => hb.startsWith(p));
+            return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+          } catch { return 0; }
+        });
+
+      const enqueuePortals = async (targetQueue) => {
+        const candidates = getAppPortalOrigins().filter(p => !probedPortalOrigins.has(p)).slice(0, 4);
+        if (candidates.length === 0 || (Date.now() - startTime >= maxCrawlTimeMs * 0.78)) return false;
+        candidates.forEach(p => probedPortalOrigins.add(p));
+        let added = false;
+        await Promise.allSettled(candidates.map(async (portalOrigin) => {
+          try {
+            const portalRes = await this.safeFetch(portalOrigin, { timeout: 3500, customHeaders, origin, context: 'document' });
+            if (portalRes && portalRes.ok && portalRes.text && !this.isFirewallBlocked(portalRes)) {
+              const portalBase = portalRes.finalUrl || portalOrigin;
+              const enqueuePortalScript = (rawSrc) => {
+                if (!rawSrc || this.isThirdPartyTracker(rawSrc)) return;
+                try {
+                  const pUrl = new URL(rawSrc, portalBase).href;
+                  if (!visitedUrls.has(pUrl) && !enqueuedChunkUrls.has(pUrl) && !isPrefixBroken(pUrl)) {
+                    enqueuedChunkUrls.add(pUrl);
+                    targetQueue.push(pUrl);
+                    added = true;
+                  }
+                } catch { }
+              };
+
+              const portalScriptRegex = /<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
+              let psm;
+              while ((psm = portalScriptRegex.exec(portalRes.text)) !== null) {
+                enqueuePortalScript(psm[1]);
+              }
+
+              const portalLinkRegex = /<link\b[^>]*?(?:href\s*=\s*["']([^"']+)["'][^>]*?rel\s*=\s*["'](?:modulepreload|preload)["']|rel\s*=\s*["'](?:modulepreload|preload)["'][^>]*?href\s*=\s*["']([^"']+)["'])[^>]*>/gi;
+              let plm;
+              while ((plm = portalLinkRegex.exec(portalRes.text)) !== null) {
+                const lHref = plm[1] || plm[2];
+                if (lHref && (lHref.endsWith('.js') || lHref.includes('.js?'))) {
+                  enqueuePortalScript(lHref);
+                }
+              }
+
+              const portalInlineChunks = portalRes.text.match(/(?:https?:\/\/[a-zA-Z0-9.-]+)?\/_next\/static\/chunks\/[^"'\s\\]+\.js/g) || [];
+              for (const ic of portalInlineChunks) enqueuePortalScript(ic);
+            }
+          } catch { }
+        }));
+        return added;
+      };
+
+      // Pre-seed deepQueue from any portal origins already discovered in HTML/Phase 1 while SubdomainScanner runs in background
+      if (!isNormalOnly) {
+        await enqueuePortals(deepQueue);
+      }
+
+      // -----------------------------------------------------------------------
+      // PHASE 2: Deep Crawl (Run concurrently with SubdomainScanner so zero seconds are wasted idling!)
+      // -----------------------------------------------------------------------
+      const elapsedPhase2 = Date.now() - startTime;
+      const canRunPhase2 = !isNormalOnly && profile.canRunPhase2(elapsedPhase2);
+      const isCmsPortal = cmsClientLibHits >= 10 && !hasSpaFramework();
+      const maxDeepChunks = isCmsPortal ? Math.min(maxChunks, isServerless ? 320 : 480) : maxChunks;
+      const deepChunkTimeout = isServerless ? 3500 : 4000;
+      const drainDeepQueue = async () => {
+        if (deepQueue.length === 0) return;
+        await runSlidingChunkPool(
+          deepQueue,
+          chunkWorkerConcurrency,
+          () => visitedUrls.size < maxDeepChunks && (Date.now() - startTime < maxCrawlTimeMs * (isServerless ? 0.72 : 0.62)),
+          async (url) => {
+            if (visitedUrls.has(url) || isPrefixBroken(url)) return;
+            visitedUrls.add(url);
+            if (/\/etc\.clientlibs\/|\/wp-content\/|\/wp-includes\//i.test(url)) {
+              cmsClientLibHits++;
+            }
+
+            let scriptRes = await this.safeFetch(url, { timeout: deepChunkTimeout, customHeaders, context: 'script', origin });
+            if (!scriptRes.ok && (scriptRes.status === 429 || scriptRes.status >= 500 || (scriptRes.status === 0 && visitedUrls.size < 15))) {
+              await new Promise(r => setTimeout(r, 120));
+              scriptRes = await this.safeFetch(url, { timeout: isServerless ? 3000 : 3500, customHeaders, context: 'script', origin });
+            }
+            recordChunkStatus(url, scriptRes.status);
+            if (!scriptRes.ok) return;
+            const code = scriptRes.text;
+            scriptContents.set(url, code);
+
+            if (apexDomain) {
+              const codeSubs = SubdomainScanner.extractFromCode(code, apexDomain);
+              for (const cs of codeSubs) {
+                const added = addDiscoveredSubdomain(cs);
+                if (added && added !== baseCanonical && added !== apexDomain) {
+                  backendDomains.add(`https://${added}`);
+                  if (/^(?:api|apis|api-|gateway|apigw|backend|graphql|gql|rest|rpc|grpc|ws|wss|auth|oauth|sso|svc|services|webhook|webhooks|mcp|ai|erp|crm|pay|billing)\b|-api\.|-prod\.|^prod-/i.test(added)) {
+                    codeReferencedBackendDomains.add(`https://${added}`);
+                  }
+                }
+              }
+            }
+
+            const skipDeepVendorScan = isCmsOrVendorScript(url);
+            if (!skipDeepVendorScan) {
+              const chunkOrigin = (function () { try { return new URL(url).origin; } catch { return origin; } })();
+              for (const pattern of chunkPatterns) {
+                pattern.lastIndex = 0;
+                let cm;
+                while ((cm = pattern.exec(code)) !== null) {
+                  const rawChunk = cm[1] || cm[0];
+                  if (rawChunk && !rawChunk.includes('node_modules')) {
+                    try {
+                      const resolvedChunkUrl = resolveChunkTarget(rawChunk, url);
+                      if (!visitedUrls.has(resolvedChunkUrl) && !enqueuedChunkUrls.has(resolvedChunkUrl) && !isPrefixBroken(resolvedChunkUrl)) {
+                        enqueuedChunkUrls.add(resolvedChunkUrl);
+                        deepQueue.push(resolvedChunkUrl);
+                      }
+                    } catch { }
+                  }
+                }
+              }
+
+              if (code.includes('.js') && (code.includes('ChunkLoadError') || code.includes('__webpack_require__') || code.includes('-es2015.'))) {
+                const wpChunks = this.extractWebpackLazyChunkUrls(code, url);
+                for (const wpUrl of wpChunks) {
+                  if (!visitedUrls.has(wpUrl) && !enqueuedChunkUrls.has(wpUrl) && !isPrefixBroken(wpUrl)) {
+                    enqueuedChunkUrls.add(wpUrl);
+                    deepQueue.push(wpUrl);
+                  }
+                }
+              }
+
+              deepTablePattern.lastIndex = 0;
+              let dtm;
+              while ((dtm = deepTablePattern.exec(code)) !== null) {
+                const rawChunk = dtm[1];
+                if (rawChunk && !rawChunk.includes('node_modules')) {
+                  try {
+                    let deepUrl = null;
+                    if (url.includes('/assets/')) {
+                      deepUrl = new URL('/assets/' + rawChunk.replace(/^\.\//, ''), chunkOrigin).href;
+                    } else {
+                      deepUrl = new URL(rawChunk, url).href;
+                    }
+                    if (deepUrl && !visitedUrls.has(deepUrl) && !enqueuedChunkUrls.has(deepUrl) && !isPrefixBroken(deepUrl)) {
+                      enqueuedChunkUrls.add(deepUrl);
+                      deepQueue.push(deepUrl);
+                    }
+                  } catch { }
+                }
+              }
+            }
+
+            const domainMatches = code.match(/https?:\/\/[a-zA-Z0-9_\-\.]+(?:\.[a-zA-Z]{2,})(?::\d+)?/g) || [];
+            for (const d of domainMatches) {
+              if (this.isBackendCandidateDomain(d, origin)) {
+                backendDomains.add(d);
+                codeReferencedBackendDomains.add(d);
+              }
+            }
+          }
+        );
+      };
+
+      if (canRunPhase2) {
+        if (!isCmsPortal || allEndpoints.size < 40) {
+          const commonSubpages = hasSpaFramework() || allEndpoints.size < 40
+            ? ['/ai', '/quiz', '/privacy-policy', '/terms']
+            : [];
+          const targetInternalRoutes = Array.from(new Set([
+            ...Array.from(discoveredPages).filter(p => p !== '/' && !p.startsWith('/api/')).slice(0, 16),
+            ...commonSubpages
+          ])).slice(0, 16);
+
+          if (targetInternalRoutes.length > 0 && Date.now() - startTime < maxCrawlTimeMs * 0.70) {
+            await Promise.allSettled(targetInternalRoutes.map(async (sr) => {
+              try {
+                const srUrl = new URL(sr, origin).href;
+                const srRes = await this.safeFetch(srUrl, { timeout: 2000, customHeaders });
+                if (srRes.ok && srRes.status === 200 && srRes.text) {
+                  const isCatchAllFallback = srRes.text.length === html.length && srRes.text === html;
+                  if (!isCatchAllFallback) {
+                    if (!sr.endsWith('.html') || !discoveredPages.has(sr.replace(/\.html$/, ''))) {
+                      discoveredPages.add(sr);
+                    }
+                  }
+                  const srScriptRegex = /<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
+                  let srm;
+                  while ((srm = srScriptRegex.exec(srRes.text)) !== null) {
+                    if (!this.isThirdPartyTracker(srm[1])) {
+                      try {
+                        const subScriptUrl = new URL(srm[1], origin).href;
+                        if (!visitedUrls.has(subScriptUrl) && !enqueuedChunkUrls.has(subScriptUrl) && !isPrefixBroken(subScriptUrl)) {
+                          enqueuedChunkUrls.add(subScriptUrl);
+                          deepQueue.push(subScriptUrl);
+                        }
+                      } catch { }
+                    }
+                  }
+                }
+              } catch { }
+            }));
+          }
+        }
+        await drainDeepQueue();
+      }
+
+      // Await concurrent Subdomain Perimeter Discovery (now overlapping with Phase 1 & Phase 2!)
       try {
         const elapsedSoFar = Date.now() - startTime;
         const remainingBudget = Math.max(0, maxCrawlTimeMs - elapsedSoFar);
-        const maxSubdomainBudgetMs = profile.maxSubdomainBudgetMs ? profile.maxSubdomainBudgetMs(elapsedSoFar) : 30000;
-        const subdomainWaitTimeout = isServerless
-          ? Math.min(remainingBudget, maxSubdomainBudgetMs)
-          : Math.min(remainingBudget, Math.max(10000, maxSubdomainBudgetMs));
+        const maxSubdomainBudgetMs = profile.maxSubdomainBudgetMs ? profile.maxSubdomainBudgetMs(elapsedSoFar) : 18000;
+        const subdomainWaitTimeout = Math.min(remainingBudget, maxSubdomainBudgetMs);
         const harvested = await Promise.race([
           subDiscoveryPromise,
           new Promise((resolve) => setTimeout(() => {
@@ -2657,82 +2934,19 @@ class UniversalApiCrawler {
         console.warn('Subdomain discovery skipped:', subErr?.message || String(subErr));
       }
 
-      // First-Party Application Portal & API Docs Discovery (e.g. app.finstackk.com, portal.*, dashboard.*, console.*)
-      const origApex = this.getApexDomain(hostname);
-      const portalPriority = ['app.', 'portal.', 'dashboard.', 'console.', 'platform.', 'studio.', 'admin.', 'developer.', 'developers.', 'trust.'];
-      const appPortalOrigins = Array.from(backendDomains)
-        .filter(d => {
-          try {
-            const u = new URL(d);
-            const uHost = u.hostname.toLowerCase();
-            const uCan = SubdomainScanner.canonicalize(uHost);
-            if (historicalSubdomainsSet.has(uCan) && !liveSubdomainsSet.has(uCan)) return false;
-            const uApex = this.getApexDomain(uHost);
-            return uApex === origApex && uHost !== hostname && portalPriority.some(p => uHost.startsWith(p));
-          } catch { return false; }
-        })
-        .sort((a, b) => {
-          try {
-            const ha = new URL(a).hostname.toLowerCase();
-            const hb = new URL(b).hostname.toLowerCase();
-            const ia = portalPriority.findIndex(p => ha.startsWith(p));
-            const ib = portalPriority.findIndex(p => hb.startsWith(p));
-            return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-          } catch { return 0; }
-        });
-
-      if (appPortalOrigins.length > 0 && (Date.now() - startTime < maxCrawlTimeMs * 0.75)) {
-        const targetPortalQueue = isNormalOnly ? normalQueue : deepQueue;
-        await Promise.allSettled(appPortalOrigins.slice(0, 5).map(async (portalOrigin) => {
-          try {
-            const portalRes = await this.safeFetch(portalOrigin, { timeout: 6000, customHeaders, origin, context: 'document' });
-            if (portalRes && portalRes.ok && portalRes.text && !this.isFirewallBlocked(portalRes)) {
-              const portalBase = portalRes.finalUrl || portalOrigin;
-              const enqueuePortalScript = (rawSrc) => {
-                if (!rawSrc || this.isThirdPartyTracker(rawSrc)) return;
-                try {
-                  const pUrl = new URL(rawSrc, portalBase).href;
-                  if (!visitedUrls.has(pUrl) && !enqueuedChunkUrls.has(pUrl)) {
-                    enqueuedChunkUrls.add(pUrl);
-                    targetPortalQueue.push(pUrl);
-                  }
-                } catch { }
-              };
-
-              // 1. Standard <script src="..."> tags
-              const portalScriptRegex = /<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
-              let psm;
-              while ((psm = portalScriptRegex.exec(portalRes.text)) !== null) {
-                enqueuePortalScript(psm[1]);
-              }
-
-              // 2. Vite / ESM <link rel="modulepreload" | "preload" href="...js"> tags
-              const portalLinkRegex = /<link\b[^>]*?(?:href\s*=\s*["']([^"']+)["'][^>]*?rel\s*=\s*["'](?:modulepreload|preload)["']|rel\s*=\s*["'](?:modulepreload|preload)["'][^>]*?href\s*=\s*["']([^"']+)["'])[^>]*>/gi;
-              let plm;
-              while ((plm = portalLinkRegex.exec(portalRes.text)) !== null) {
-                const lHref = plm[1] || plm[2];
-                if (lHref && (lHref.endsWith('.js') || lHref.includes('.js?'))) {
-                  enqueuePortalScript(lHref);
-                }
-              }
-
-              // 3. Next.js inline RSC / chunk manifest references
-              const portalInlineChunks = portalRes.text.match(/(?:https?:\/\/[a-zA-Z0-9.-]+)?\/_next\/static\/chunks\/[^"'\s\\]+\.js/g) || [];
-              for (const ic of portalInlineChunks) enqueuePortalScript(ic);
-            }
-          } catch { }
-        }));
-
-        // In normal-only crawl mode, immediately traverse newly discovered app.* portal bundles
+      // Check any newly discovered app.* / portal.* origins uncovered by SubdomainScanner
+      const newlyAddedPortalChunks = await enqueuePortals(isNormalOnly ? normalQueue : deepQueue);
+      if (newlyAddedPortalChunks) {
         if (isNormalOnly && normalQueue.length > 0) {
           await runSlidingChunkPool(
             normalQueue,
             chunkWorkerConcurrency,
             () => visitedUrls.size < maxNormalChunks && (Date.now() - startTime < maxCrawlTimeMs * 0.72),
             async (url) => {
-              if (visitedUrls.has(url)) return;
+              if (visitedUrls.has(url) || isPrefixBroken(url)) return;
               visitedUrls.add(url);
               const scriptRes = await this.safeFetch(url, { timeout: chunkTimeout, customHeaders, context: 'script', origin });
+              recordChunkStatus(url, scriptRes.status);
               if (!scriptRes.ok) return;
               const code = scriptRes.text;
               scriptContents.set(url, code);
@@ -2743,9 +2957,8 @@ class UniversalApiCrawler {
                   const rawChunk = cm[1] || cm[0];
                   if (rawChunk && !rawChunk.includes('node_modules')) {
                     try {
-                      const chunkOrigin = new URL(url).origin;
-                      const resolvedChunkUrl = new URL(rawChunk, chunkOrigin).href;
-                      if (!visitedUrls.has(resolvedChunkUrl) && !enqueuedChunkUrls.has(resolvedChunkUrl)) {
+                      const resolvedChunkUrl = resolveChunkTarget(rawChunk, url);
+                      if (!visitedUrls.has(resolvedChunkUrl) && !enqueuedChunkUrls.has(resolvedChunkUrl) && !isPrefixBroken(resolvedChunkUrl)) {
                         enqueuedChunkUrls.add(resolvedChunkUrl);
                         normalQueue.push(resolvedChunkUrl);
                       }
@@ -2760,156 +2973,13 @@ class UniversalApiCrawler {
           for (const [ep, mSet] of allEndpoints.entries()) {
             normalEndpoints.set(ep, new Set(mSet));
           }
+        } else if (!isNormalOnly && canRunPhase2) {
+          await drainDeepQueue();
         }
       }
 
-      // -----------------------------------------------------------------------
-      // PHASE 2: Deep Crawl (If not normal-only, traverse all lazy chunks & sub-routes)
-      // Serverless Adaptive: executes Phase 2 dynamically when execution budget permits
-      // -----------------------------------------------------------------------
-      const elapsedPhase2 = Date.now() - startTime;
-      const canRunPhase2 = !isNormalOnly && profile.canRunPhase2(elapsedPhase2);
+      // Extract deep role-gated and lazy-loaded endpoints across all discovered chunks
       if (canRunPhase2) {
-        // Probe discovered internal sub-routes to uncover role-gated page chunks (e.g. /login, /admin, /dashboard, /ai, /quiz)
-        const commonSubpages = ['/ai', '/ai/index.html', '/quiz', '/quiz/index.html', '/privacy-policy', '/terms'];
-        const targetInternalRoutes = Array.from(new Set([
-          ...Array.from(discoveredPages).filter(p => p !== '/' && !p.startsWith('/api/')).slice(0, 16),
-          ...commonSubpages
-        ]));
-
-        const subpageBatchSize = 8;
-        for (let i = 0; i < targetInternalRoutes.length; i += subpageBatchSize) {
-          if (Date.now() - startTime >= maxCrawlTimeMs) break;
-          const batchRoutes = targetInternalRoutes.slice(i, i + subpageBatchSize);
-          await Promise.allSettled(batchRoutes.map(async (sr) => {
-            try {
-              const srUrl = new URL(sr, origin).href;
-              const srRes = await this.safeFetch(srUrl, { timeout: 2500, customHeaders });
-              if (srRes.ok && srRes.status === 200 && srRes.text) {
-                // SPA Catch-All Guard: If the probed subpage returns the exact same HTML as the root homepage,
-                // it is an SPA wildcard fallback (not an authentic distinct page)
-                const isCatchAllFallback = srRes.text.length === html.length && srRes.text === html;
-                if (!isCatchAllFallback) {
-                  if (!sr.endsWith('.html') || !discoveredPages.has(sr.replace(/\.html$/, ''))) {
-                    discoveredPages.add(sr);
-                  }
-                }
-                const srScriptRegex = /<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
-                let srm;
-                while ((srm = srScriptRegex.exec(srRes.text)) !== null) {
-                  if (!this.isThirdPartyTracker(srm[1])) {
-                    try {
-                      const subScriptUrl = new URL(srm[1], origin).href;
-                      if (!visitedUrls.has(subScriptUrl) && !enqueuedChunkUrls.has(subScriptUrl)) {
-                        enqueuedChunkUrls.add(subScriptUrl);
-                        deepQueue.push(subScriptUrl);
-                      }
-                    } catch { }
-                  }
-                }
-              }
-            } catch { }
-          }));
-        }
-
-        // Exhaustively process all dynamic code-split chunks up to chunk limit or queue exhaustion
-        const maxDeepChunks = maxChunks;
-        const deepChunkTimeout = isServerless ? 4000 : 4500;
-        await runSlidingChunkPool(
-          deepQueue,
-          chunkWorkerConcurrency,
-          () => visitedUrls.size < maxDeepChunks && (Date.now() - startTime < maxCrawlTimeMs * (isServerless ? 0.88 : 0.7)),
-          async (url) => {
-            if (visitedUrls.has(url)) return;
-            visitedUrls.add(url);
-
-            let scriptRes = await this.safeFetch(url, { timeout: deepChunkTimeout, customHeaders, context: 'script', origin });
-            if (!scriptRes.ok && (scriptRes.status === 0 || scriptRes.status === 429 || scriptRes.status >= 500)) {
-              await new Promise(r => setTimeout(r, 120));
-              scriptRes = await this.safeFetch(url, { timeout: isServerless ? 3500 : 4000, customHeaders, context: 'script', origin });
-            }
-            if (!scriptRes.ok) return;
-            const code = scriptRes.text;
-            scriptContents.set(url, code);
-
-            if (apexDomain) {
-              const codeSubs = SubdomainScanner.extractFromCode(code, apexDomain);
-              for (const cs of codeSubs) {
-                const added = addDiscoveredSubdomain(cs);
-                if (added && added !== baseCanonical && added !== apexDomain) {
-                  backendDomains.add(`https://${added}`);
-                  if (/^(?:api|apis|api-|gateway|apigw|backend|graphql|gql|rest|rpc|grpc|ws|wss|auth|oauth|sso|svc|services|webhook|webhooks|mcp|ai|erp|crm|pay|billing)\b|-api\.|-prod\.|^prod-/i.test(added)) {
-                    codeReferencedBackendDomains.add(`https://${added}`);
-                  }
-                }
-              }
-            }
-
-            // Discover standard & nested chunks inside portal/deep entry bundles (Vite, Next.js, Webpack, CRA, Nuxt, Angular)
-            const chunkOrigin = (function () { try { return new URL(url).origin; } catch { return origin; } })();
-            for (const pattern of chunkPatterns) {
-              pattern.lastIndex = 0;
-              let cm;
-              while ((cm = pattern.exec(code)) !== null) {
-                const rawChunk = cm[1] || cm[0];
-                if (rawChunk && !rawChunk.includes('node_modules')) {
-                  try {
-                    const chunkBase = (!rawChunk.startsWith('./') && !rawChunk.startsWith('../') && rawChunk.includes('/'))
-                      ? (url.startsWith(docBaseUrl) ? docBaseUrl : chunkOrigin)
-                      : url;
-                    const resolvedChunkUrl = new URL(rawChunk, chunkBase).href;
-                    if (!visitedUrls.has(resolvedChunkUrl) && !enqueuedChunkUrls.has(resolvedChunkUrl)) {
-                      enqueuedChunkUrls.add(resolvedChunkUrl);
-                      deepQueue.push(resolvedChunkUrl);
-                    }
-                  } catch { }
-                }
-              }
-            }
-
-            if (code.includes('.js') && (code.includes('ChunkLoadError') || code.includes('__webpack_require__') || code.includes('-es2015.'))) {
-              const wpChunks = this.extractWebpackLazyChunkUrls(code, url);
-              for (const wpUrl of wpChunks) {
-                if (!visitedUrls.has(wpUrl) && !enqueuedChunkUrls.has(wpUrl)) {
-                  enqueuedChunkUrls.add(wpUrl);
-                  deepQueue.push(wpUrl);
-                }
-              }
-            }
-
-            // Nested deep chunks (bare Rollup/Vite chunk table entries without /assets/ prefix)
-            deepTablePattern.lastIndex = 0;
-            let dtm;
-            while ((dtm = deepTablePattern.exec(code)) !== null) {
-              const rawChunk = dtm[1];
-              if (rawChunk && !rawChunk.includes('node_modules')) {
-                try {
-                  let deepUrl = null;
-                  if (url.includes('/assets/')) {
-                    deepUrl = new URL('/assets/' + rawChunk.replace(/^\.\//, ''), chunkOrigin).href;
-                  } else {
-                    deepUrl = new URL(rawChunk, url).href;
-                  }
-                  if (!visitedUrls.has(deepUrl) && !enqueuedChunkUrls.has(deepUrl)) {
-                    enqueuedChunkUrls.add(deepUrl);
-                    deepQueue.push(deepUrl);
-                  }
-                } catch { }
-              }
-            }
-
-            // Discover backend service domains & microservices
-            const domainMatches = code.match(/https?:\/\/[a-zA-Z0-9_\-\.]+(?:\.[a-zA-Z]{2,})(?::\d+)?/g) || [];
-            for (const d of domainMatches) {
-              if (this.isBackendCandidateDomain(d, origin)) {
-                backendDomains.add(d);
-                codeReferencedBackendDomains.add(d);
-              }
-            }
-          }
-        );
-
-        // Extract deep role-gated and lazy-loaded endpoints across all discovered chunks
         for (const [chunkUrl, chunkCode] of scriptContents.entries()) {
           this.extractEndpointsFromCode(chunkCode, chunkUrl, origin, allEndpoints, backendDomains, distinctEntities, { isDeepMode: true, verifiedApiRoutes, discoveredPages, endpointSubdomainMap, codeReferencedBackendDomains, addDiscoveredSubdomain });
         }
@@ -2965,15 +3035,16 @@ class UniversalApiCrawler {
         }
       }
 
-      // Ensure background multi-signal subdomain perimeter discovery is fully awaited before gateway probing
+      // Bounded non-blocking sync for any remaining subdomain harvest before gateway probing
       if (pSubdomainDiscovery || subDiscoveryPromise) {
         try {
           const elapsed = Date.now() - startTime;
           const remainingBudget = Math.max(0, maxCrawlTimeMs - elapsed);
-          if (remainingBudget > 500) {
+          const syncCap = Math.min(remainingBudget, isServerless ? 1500 : 2500);
+          if (syncCap > 300) {
             const fullHarvest = await Promise.race([
               (pSubdomainDiscovery || subDiscoveryPromise),
-              new Promise((resolve) => setTimeout(() => resolve([]), remainingBudget))
+              new Promise((resolve) => setTimeout(() => resolve([]), syncCap))
             ]);
             if (Array.isArray(fullHarvest) && fullHarvest.length > 0) {
               const hStatusMap = fullHarvest.statusMap || {};
@@ -3013,6 +3084,14 @@ class UniversalApiCrawler {
         }
       }
       const infraPrefixes = ['autoconfig', 'autodiscover', 'ftp', 'mail', 'webmail', 'cpanel', 'whm', 'ns', 'dns', 'mx', 'smtp', 'pop', 'imap', 'sip', 'lyncdiscover'];
+      const isDeepInternalInfraHost = (h) => {
+        if (!h) return true;
+        const hl = h.toLowerCase();
+        if (/^\d{2,}-/.test(hl)) return true;
+        if (/\.(?:infra|ivr|cos|dog|gcc|mediapaas|internal|corp|prd|prod|local)\./.test(hl)) return true;
+        if (hl.split('.').length >= 5 && !/^(?:api|apis|auth|ai|gateway)\./.test(hl)) return true;
+        return false;
+      };
       const extGateways = Array.from(candidateGateways).filter(d => {
         try {
           const gwHost = new URL(d).hostname;
@@ -3021,6 +3100,7 @@ class UniversalApiCrawler {
           if (historicalSubdomainsSet.has(gwCan) && !liveSubdomainsSet.has(gwCan) && !codeReferencedBackendDomains.has(d)) return false;
           const prefix = gwHost.split('.')[0].toLowerCase();
           if (infraPrefixes.includes(prefix)) return false;
+          if (!codeReferencedBackendDomains.has(d) && !codeReferencedBackendDomains.has(`https://${gwHost}`) && isDeepInternalInfraHost(gwHost)) return false;
           const gwApex = this.getApexDomain(gwHost);
           const isSameApex = gwApex && originApex && gwApex === originApex;
           const isPaaS = gwHost.includes('.supabase.co') || gwHost.includes('.onrender.com') ||
@@ -3039,7 +3119,7 @@ class UniversalApiCrawler {
 
       // Sort external gateways prioritizing genuine API backends and PaaS endpoints over generic subdomains
       const nonBackendSubdomainPrefixRegex = /^(?:help|support|docs|blog|community|forum|forums|shop|store|status|careers|news|press|events|university|academy|learn|wiki|marketing|mail|webmail|ftp|autoconfig|autodiscover|www)\./i;
-      const maxGatewaysToProbe = isServerless ? 16 : 24;
+      const maxGatewaysToProbe = isServerless ? 16 : 28;
       const prioritizedGateways = extGateways.sort((a, b) => {
         const score = (url) => {
           const l = url.toLowerCase();
@@ -3054,6 +3134,10 @@ class UniversalApiCrawler {
             const h = new URL(url).hostname.toLowerCase();
             if (originApex && (h === originApex || h === `www.${originApex}`)) s -= 15;
             if (nonBackendSubdomainPrefixRegex.test(h)) s -= 20;
+            const depth = h.split('.').length;
+            if (depth <= 3) s += 12;
+            else if (depth >= 4) s -= (depth - 3) * 8;
+            if (/^\d+[-_.]/.test(h)) s -= 25;
           } catch { }
           return s;
         };
@@ -3133,13 +3217,15 @@ class UniversalApiCrawler {
       const diagnosticEndpoints = ['/api/health', '/health', '/healthz'];
       const elapsedGateways = Date.now() - startTime;
       if (elapsedGateways < maxCrawlTimeMs * 0.85 && profile.canRunGatewayProbes(elapsedGateways)) {
-        await Promise.allSettled(prioritizedGateways.map(async (extGateway) => {
+        await Promise.allSettled(prioritizedGateways.map(async (extGateway, gwIndex) => {
           const isPrimaryApi = extGateway === primaryApiGateway;
           const gwHost = new URL(extGateway).hostname;
           const gwCanonical = SubdomainScanner.canonicalize(gwHost);
+          let gwReachable = false;
+          let gwMaybeWordPress = false;
 
           try {
-            const gwRes = await this.safeFetch(extGateway, { timeout: isServerless ? 3500 : 5000, customHeaders });
+            const gwRes = await this.safeFetch(extGateway, { timeout: isServerless ? 1700 : 2300, customHeaders });
             if (gwRes && gwRes.headers) {
               if (isPrimaryApi) {
                 primaryApiHeaders = { ...primaryApiHeaders, ...gwRes.headers };
@@ -3147,6 +3233,12 @@ class UniversalApiCrawler {
                 extGatewayHeaders = { ...extGatewayHeaders, ...gwRes.headers };
               }
             }
+            // Fast-fail unreachable/timed-out or firewall-blocked gateways so dead hosts never burn another 6s on /wp-json & /healthz
+            if (!gwRes || gwRes.status === 0 || this.isFirewallBlocked(gwRes)) {
+              return;
+            }
+            gwReachable = true;
+            gwMaybeWordPress = Boolean(gwRes.ok && (gwRes.text?.includes('wp-content') || gwRes.text?.includes('wp-json') || gwRes.headers?.['link']?.includes('api.w.org')));
 
             // Detect JSON API Gateways (even if responding with 400 Bad Request or 401 Unauthorized without auth headers)
             const allowMethods = gwRes.headers && gwRes.headers['access-control-allow-methods'];
@@ -3169,12 +3261,17 @@ class UniversalApiCrawler {
                 if (!normalEndpoints.has(ep)) normalEndpoints.set(ep, new Set());
                 methods.forEach(m => normalEndpoints.get(ep).add(m));
               }
+            }
 
-              // Speculatively probe OpenAPI / Swagger on this detected API Gateway in parallel
-              const specPaths = ['/openapi.json', '/swagger.json', '/v3/api-docs', '/v2/api-docs', '/api-docs', '/docs/openapi.json', '/v1', '/v2'];
+            // Speculatively probe OpenAPI / Swagger on confirmed JSON API or dedicated API/Developer gateways
+            const isDedicatedSpecHost = isJsonApi || /^(?:api|apis|api-|gateway|apigw|developer|developers|graphql|rest)\./i.test(gwHost);
+            if (isDedicatedSpecHost) {
+              const specPaths = isJsonApi
+                ? ['/openapi.json', '/swagger.json', '/v3/api-docs', '/v2/api-docs', '/api-docs', '/docs/openapi.json', '/v1', '/v2']
+                : ['/openapi.json', '/swagger.json', '/v3/api-docs'];
               await Promise.allSettled(specPaths.map(async (sp) => {
                 try {
-                  const spRes = await this.safeFetch(new URL(sp, extGateway).href, { timeout: 2000, isApi: true });
+                  const spRes = await this.safeFetch(new URL(sp, extGateway).href, { timeout: 1400, isApi: true });
                   if (spRes.ok && (spRes.contentType?.includes('json') || spRes.text?.trim().startsWith('{'))) {
                     try {
                       const parsed = JSON.parse(spRes.text);
@@ -3196,7 +3293,9 @@ class UniversalApiCrawler {
                   }
                 } catch { }
               }));
-            } else if (gwHost.startsWith('auth.') || gwHost.startsWith('identity.') || gwHost.startsWith('login.') || gwHost.startsWith('sso.')) {
+            }
+
+            if (!isJsonApi && (gwHost.startsWith('auth.') || gwHost.startsWith('identity.') || gwHost.startsWith('login.') || gwHost.startsWith('sso.'))) {
               // Register standard Auth & OAuth2/OIDC microservice endpoints
               const authEndpoints = ['/oauth2/v1/authorize', '/oauth2/v1/token', '/oauth2/v1/userinfo', '/login', '/logout'];
               for (const ap of authEndpoints) {
@@ -3248,52 +3347,56 @@ class UniversalApiCrawler {
             }
           } catch { }
 
-          // 1. Probe WordPress REST API manifest (/wp-json/) on subdomain perimeter
-          try {
-            const wpSubUrl = new URL('/wp-json/', extGateway).href;
-            const wpSubRes = await this.safeFetch(wpSubUrl, { timeout: 2500, customHeaders });
-            if (wpSubRes && wpSubRes.ok && (wpSubRes.contentType?.includes('application/json') || wpSubRes.text?.trim().startsWith('{'))) {
-              const wpSubData = JSON.parse(wpSubRes.text);
-              if (wpSubData && wpSubData.routes && typeof wpSubData.routes === 'object') {
-                const wpPrefix = '/wp-json';
-                for (const [rawRoute, routeInfo] of Object.entries(wpSubData.routes)) {
-                  let fullRoute = rawRoute;
-                  if (!fullRoute.startsWith(wpPrefix)) {
-                    fullRoute = rawRoute === '/' ? wpPrefix : `${wpPrefix}${rawRoute.startsWith('/') ? '' : '/'}${rawRoute}`;
-                  }
-                  const normalized = this.normalizeApiPath(fullRoute);
-                  if (normalized) {
-                    let targetPath = normalized;
-                    if (allEndpoints.has(normalized)) {
-                      targetPath = `//${gwHost}${normalized}`;
+          // 1. Probe WordPress REST API manifest (/wp-json/) only when gateway shows WordPress markers
+          if (gwMaybeWordPress) {
+            try {
+              const wpSubUrl = new URL('/wp-json/', extGateway).href;
+              const wpSubRes = await this.safeFetch(wpSubUrl, { timeout: 2200, customHeaders });
+              if (wpSubRes && wpSubRes.ok && (wpSubRes.contentType?.includes('application/json') || wpSubRes.text?.trim().startsWith('{'))) {
+                const wpSubData = JSON.parse(wpSubRes.text);
+                if (wpSubData && wpSubData.routes && typeof wpSubData.routes === 'object') {
+                  const wpPrefix = '/wp-json';
+                  for (const [rawRoute, routeInfo] of Object.entries(wpSubData.routes)) {
+                    let fullRoute = rawRoute;
+                    if (!fullRoute.startsWith(wpPrefix)) {
+                      fullRoute = rawRoute === '/' ? wpPrefix : `${wpPrefix}${rawRoute.startsWith('/') ? '' : '/'}${rawRoute}`;
                     }
-                    endpointSubdomainMap.set(targetPath, gwCanonical);
-                    verifiedApiRoutes.add(targetPath);
-                    if (!allEndpoints.has(targetPath)) allEndpoints.set(targetPath, new Set());
-                    const methods = Array.isArray(routeInfo?.methods) ? routeInfo.methods : ['GET'];
-                    for (const m of methods) {
-                      allEndpoints.get(targetPath).add(String(m).toUpperCase());
-                    }
-                    if (isNormalOnly) {
-                      if (!normalEndpoints.has(targetPath)) normalEndpoints.set(targetPath, new Set());
+                    const normalized = this.normalizeApiPath(fullRoute);
+                    if (normalized) {
+                      let targetPath = normalized;
+                      if (allEndpoints.has(normalized)) {
+                        targetPath = `//${gwHost}${normalized}`;
+                      }
+                      endpointSubdomainMap.set(targetPath, gwCanonical);
+                      verifiedApiRoutes.add(targetPath);
+                      if (!allEndpoints.has(targetPath)) allEndpoints.set(targetPath, new Set());
+                      const methods = Array.isArray(routeInfo?.methods) ? routeInfo.methods : ['GET'];
                       for (const m of methods) {
-                        normalEndpoints.get(targetPath).add(String(m).toUpperCase());
+                        allEndpoints.get(targetPath).add(String(m).toUpperCase());
+                      }
+                      if (isNormalOnly) {
+                        if (!normalEndpoints.has(targetPath)) normalEndpoints.set(targetPath, new Set());
+                        for (const m of methods) {
+                          normalEndpoints.get(targetPath).add(String(m).toUpperCase());
+                        }
                       }
                     }
                   }
                 }
               }
-            }
-          } catch { }
+            } catch { }
+          }
 
-          // Concurrent live diagnostic probes for sub-domain backends with bounded timeout
-          try {
-            const probePromises = diagnosticEndpoints.map(async (diagPath) => {
-              const probeUrl = new URL(diagPath, extGateway).href;
-              const res = await this.safeFetch(probeUrl, { timeout: isServerless ? 2500 : 3500, customHeaders });
-              return { diagPath, res, extGateway };
-            });
-            const probeResults = await Promise.allSettled(probePromises);
+          // Concurrent live diagnostic probes for top reachable sub-domain backends with bounded timeout
+          const shouldProbeDiagnostics = gwReachable && (gwIndex < 6 || isPrimaryApi || codeReferencedBackendDomains.has(extGateway));
+          if (shouldProbeDiagnostics) {
+            try {
+              const probePromises = diagnosticEndpoints.map(async (diagPath) => {
+                const probeUrl = new URL(diagPath, extGateway).href;
+                const res = await this.safeFetch(probeUrl, { timeout: isServerless ? 1800 : 2200, customHeaders });
+                return { diagPath, res, extGateway };
+              });
+              const probeResults = await Promise.allSettled(probePromises);
             for (const item of probeResults) {
               if (item.status === 'fulfilled' && item.value) {
                 const { diagPath, res, extGateway: gw } = item.value;
@@ -3331,7 +3434,8 @@ class UniversalApiCrawler {
                 }
               }
             }
-          } catch { }
+            } catch { }
+          }
         }));
       }
 
@@ -3397,15 +3501,16 @@ class UniversalApiCrawler {
       const genuineScrapedEndpoints = Array.from(allEndpoints.keys()).filter(ep => ep !== '/' && !ep.startsWith('/api/health') && !ep.startsWith('/health'));
 
 
-      // Ensure background multi-signal subdomain perimeter discovery is fully awaited before Stage 6 synthesis
+      // Bounded non-blocking sync for subdomain perimeter discovery before Stage 6 synthesis
       if (pSubdomainDiscovery || subDiscoveryPromise) {
         try {
           const elapsed = Date.now() - startTime;
           const remainingBudget = Math.max(0, maxCrawlTimeMs - elapsed);
-          if (remainingBudget > 800) {
+          const pre6Cap = Math.min(remainingBudget, isServerless ? 1500 : 2500);
+          if (pre6Cap > 300) {
             const preStage6Harvest = await Promise.race([
               (pSubdomainDiscovery || subDiscoveryPromise),
-              new Promise((resolve) => setTimeout(() => resolve([]), remainingBudget))
+              new Promise((resolve) => setTimeout(() => resolve([]), pre6Cap))
             ]);
             if (Array.isArray(preStage6Harvest) && preStage6Harvest.length > 0) {
               const hStatusMap = preStage6Harvest.statusMap || {};
@@ -3441,19 +3546,45 @@ class UniversalApiCrawler {
       }
 
       // Enterprise federated perimeter detection: If a domain has verified LIVE subdomains,
-      // synthesize the authentic distributed service mesh and ensure all AI, API, Auth, and Cloud gateways are mapped
+      // synthesize the authentic distributed service mesh and ensure all AI, API, Auth, and Cloud gateways are mapped.
+      // For ultra-mega domains (10k-100k+ Chaos/CT subdomains), prioritize clean service gateways & cap synthesized
+      // entries to keep OpenAPI synthesis fast (<100ms) and stay well under Vercel's 4.5MB serverless response ceiling.
+      const cleanHostname = SubdomainScanner.canonicalize(hostname);
+      const cleanHostnameLower = cleanHostname.toLowerCase();
+      const apexLower = (apexDomain || '').toLowerCase();
+      const wwwApexLower = apexLower ? `www.${apexLower}` : '';
+      const wwwHostLower = `www.${hostname.toLowerCase()}`;
       const livePerimeterPool = liveSubdomainsSet.size > 0 ? Array.from(liveSubdomainsSet) : discoveredSubdomainsList;
       const registeredServiceMeshSubdomains = new Set();
       const synthesizedRoutes = new Set();
+      const MAX_SYNTHESIZED_SUBDOMAINS = isServerless ? 2000 : 5000;
       const isMultiSubdomainArchitecture = livePerimeterPool.length >= 3 && (genuineScrapedApis.length < 50 || genuineScrapedEndpoints.length < livePerimeterPool.length * 0.5);
       if ((isMultiSubdomainArchitecture || isWafChallenge || genuineScrapedApis.length === 0 || visitedUrls.size <= 3) && livePerimeterPool.length > 1) {
         const infraPrefixes = new Set(['autoconfig', 'autodiscover', 'ftp', 'mail', 'webmail', 'cpanel', 'whm', 'ns', 'dns', 'mx', 'smtp', 'pop', 'imap', 'sip', 'lyncdiscover', 'kp']);
-        for (const sub of livePerimeterPool) {
+        const servicePool = livePerimeterPool.length > MAX_SYNTHESIZED_SUBDOMAINS
+          ? livePerimeterPool.slice().sort((a, b) => {
+              const pa = String(a).toLowerCase();
+              const pb = String(b).toLowerCase();
+              const rank = (h) => {
+                const p = h.split('.')[0];
+                let r = h.split('.').length * 10;
+                if (/^(?:api|apis|api-|gateway|backend|graphql|rest|auth|oauth|sso|ai|copilot|llm|genai|mcp)/.test(p)) r -= 50;
+                else if (/^(?:app|portal|cloud|data|dev|developers|admin|console|pay|billing|account|accounts)/.test(p)) r -= 30;
+                if (/^\d+[-_.]/.test(p) || /\.(?:infra|ivr|cos|dog|gcc|mediapaas|prd|prod)\./.test(h)) r += 100;
+                return r;
+              };
+              const diff = rank(pa) - rank(pb);
+              return diff !== 0 ? diff : (pa < pb ? -1 : pa > pb ? 1 : 0);
+            })
+          : livePerimeterPool;
+        for (const sub of servicePool) {
+          if (registeredServiceMeshSubdomains.size >= MAX_SYNTHESIZED_SUBDOMAINS) break;
           const s = String(sub || '').trim().replace(/\.$/, '').toLowerCase();
           if (!s || registeredServiceMeshSubdomains.has(s)) continue;
-          if (s === hostname.toLowerCase() || s === `www.${hostname.toLowerCase()}` || s === apexDomain.toLowerCase() || s === `www.${apexDomain.toLowerCase()}`) continue;
+          if (s === hostname.toLowerCase() || s === wwwHostLower || s === apexLower || s === wwwApexLower || s === cleanHostnameLower) continue;
           const prefix = s.split('.')[0];
           if (infraPrefixes.has(prefix) || /^\d+[-_.]/.test(prefix) || prefix.length < 2 || prefix.includes('spfm') || prefix.includes('domainkey') || (/^[a-f0-9]{12,}$/i.test(prefix) && /\d/.test(prefix)) || s.includes('._')) continue;
+          if (livePerimeterPool.length > 2000 && /\.(?:infra|ivr|cos|dog|gcc|mediapaas|prd|prod)\./.test(s)) continue;
 
           // Purely numeric, hash, or customer tenant identifiers are not API services
           if (/^\d+$/.test(prefix) || /^\d+[a-z]+$/i.test(prefix)) continue;
@@ -3552,7 +3683,7 @@ class UniversalApiCrawler {
       let genuineApisCount = 0;
       let uiPagesCount = 0;
 
-      const sortedEndpointEntries = Array.from(allEndpoints.entries()).sort(([a], [b]) => a.localeCompare(b));
+      const sortedEndpointEntries = Array.from(allEndpoints.entries()).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       for (const [ep, methods] of sortedEndpointEntries) {
         const isExplicitApi = verifiedApiRoutes.has(ep) ||
           ep.startsWith('/api/') || ep.startsWith('/api-2.0/') || ep.startsWith('/v1/') || ep.startsWith('/v2/') || ep.startsWith('/v3/') ||
@@ -3618,7 +3749,7 @@ class UniversalApiCrawler {
           }
 
           if (!epSubdomain) {
-            epSubdomain = SubdomainScanner.canonicalize(hostname);
+            epSubdomain = cleanHostname;
           }
 
           const epOrigin = (ep.startsWith('//')
@@ -3660,6 +3791,24 @@ class UniversalApiCrawler {
       const sqlStatements = [];
       const schemas = {};
 
+      const specServersSeen = new Set();
+      const specServers = [{ url: origin, description: `Live Origin Gateway (${cleanHostname})` }];
+      const prioritizedSpecSubs = discoveredSubdomainsList.length > 400
+        ? Array.from(liveSubdomainsSet.size > 0 ? liveSubdomainsSet : discoveredSubdomainsList)
+            .sort((a, b) => {
+              const dA = a.split('.').length;
+              const dB = b.split('.').length;
+              if (dA !== dB) return dA - dB;
+              return a < b ? -1 : a > b ? 1 : 0;
+            })
+            .slice(0, 400)
+        : discoveredSubdomainsList;
+      for (const d of prioritizedSpecSubs) {
+        const s = String(d || '').trim().replace(/\.$/, '').toLowerCase();
+        if (!s || s === cleanHostnameLower || specServersSeen.has(s)) continue;
+        specServersSeen.add(s);
+        specServers.push({ url: `https://${s}`, description: `Discovered Subdomain Gateway (${s})` });
+      }
       const openApiSpec = {
         openapi: '3.0.3',
         info: {
@@ -3667,13 +3816,8 @@ class UniversalApiCrawler {
           version: '1.0.0',
           description: `API Architecture reverse-engineered from ${targetUrl}`
         },
-        servers: [
-          { url: origin, description: `Live Origin Gateway (${SubdomainScanner.canonicalize(hostname)})` },
-          ...Array.from(new Set(discoveredSubdomainsList.map(d => String(d || '').trim().replace(/\.$/, '').toLowerCase())))
-            .filter(s => s && s !== SubdomainScanner.canonicalize(hostname).toLowerCase())
-            .map(d => ({ url: `https://${d}`, description: `Discovered Subdomain Gateway (${d})` }))
-        ],
-        'x-subdomains': discoveredSubdomainsList,
+        servers: specServers,
+        'x-subdomains': discoveredSubdomainsList.length > 2500 ? prioritizedSpecSubs : discoveredSubdomainsList,
         paths,
         components: {
           schemas
@@ -3728,10 +3872,11 @@ class UniversalApiCrawler {
         ? (async () => {
             try {
               const remainingBudget = Math.max(0, maxCrawlTimeMs - (Date.now() - startTime));
-              if (remainingBudget <= 800) return [];
+              const lateCap = Math.min(remainingBudget, isServerless ? 1200 : 2000);
+              if (lateCap <= 300) return [];
               const lateHarvest = await Promise.race([
                 (pSubdomainDiscovery || subDiscoveryPromise),
-                new Promise((resolve) => setTimeout(() => resolve([]), remainingBudget))
+                new Promise((resolve) => setTimeout(() => resolve([]), lateCap))
               ]);
               return Array.isArray(lateHarvest) ? lateHarvest : [];
             } catch (_lateErr) {
@@ -3743,7 +3888,11 @@ class UniversalApiCrawler {
         const pLegalTask = pLegalDocuments
           ? (() => {
               const elapsed = Date.now() - startTime;
-              const waitBudget = isServerless ? Math.min(20000, Math.max(6000, maxCrawlTimeMs - elapsed)) : Math.min(22000, Math.max(6000, maxCrawlTimeMs - elapsed));
+              const profileLegalBudget = typeof profile.maxLegalWaitMs === 'function' ? profile.maxLegalWaitMs(elapsed) : 10000;
+              const remLegalBudget = Math.max(1500, (isServerless ? 38000 : maxCrawlTimeMs) - elapsed);
+              const waitBudget = isServerless
+                ? Math.min(remLegalBudget, profileLegalBudget)
+                : Math.min(remLegalBudget, Math.max(4000, profileLegalBudget));
               return Promise.race([
                 pLegalDocuments,
                 new Promise((resolve) => setTimeout(() => resolve(null), waitBudget))
@@ -3752,6 +3901,7 @@ class UniversalApiCrawler {
           : Promise.resolve(null);
         const [resolvedLegal, lateHarvest] = await Promise.all([pLegalTask, pLateHarvestTask]);
         legalDocuments = resolvedLegal;
+        let supplementalCompleted = false;
         if (Array.isArray(lateHarvest) && lateHarvest.length > 0) {
           const lateStatusMap = lateHarvest.statusMap || {};
           const subSeen = new Set(discoveredSubdomainsList);
@@ -3792,10 +3942,12 @@ class UniversalApiCrawler {
             const hasNewLegalPages = Array.from(discoveredPages || []).some(p => /(?:privacy|terms|legal|policy|policies|tos|eula|agreement|gdpr|dpdp)/i.test(String(p)));
             const hasNewSignal = filteredSubs.length > 0 || (scriptContents && scriptContents.size > 0) || hasNewLegalPages;
 
-            if (hasNewSignal) {
+            if (hasNewSignal || !resolvedLegal) {
               const elapsed = Date.now() - startTime;
-              const suppWait = isServerless ? Math.min(8000, Math.max(3000, maxCrawlTimeMs - elapsed)) : Math.min(14000, Math.max(4000, maxCrawlTimeMs - elapsed));
-              const supplemental = await Promise.race([
+              const suppWait = isServerless
+                ? Math.max(0, Math.min(7000, 41000 - elapsed))
+                : Math.max(0, Math.min(12000, maxCrawlTimeMs - elapsed));
+              const supplemental = suppWait >= 1200 ? await Promise.race([
                 this.discoverLegalDocuments({
                   html,
                   origin: safeLegalOrigin,
@@ -3807,11 +3959,14 @@ class UniversalApiCrawler {
                   discoveredSubdomains: filteredSubs,
                   discoveredScriptUrls,
                   scriptContents,
-                  allowStatutoryFallback: true
+                  allowStatutoryFallback: true,
+                  skipPrivacy: !needsSupplementalPrivacy,
+                  skipTerms: !needsSupplementalTerms
                 }),
                 new Promise((resolve) => setTimeout(() => resolve(null), suppWait))
-              ]);
+              ]) : null;
               if (supplemental) {
+                supplementalCompleted = true;
                 if (needsSupplementalPrivacy && supplemental.privacyPolicy) {
                   legalDocuments.privacyPolicy = supplemental.privacyPolicy;
                 }
@@ -3885,6 +4040,8 @@ class UniversalApiCrawler {
           } catch { }
         }
         legalDocuments.hasLegalDocuments = Boolean(legalDocuments.privacyPolicy || legalDocuments.termsOfService || legalDocuments.policies.length > 0);
+        legalDocuments.legalDiscoveryCompleted = Boolean(resolvedLegal || supplementalCompleted);
+        legalDocuments.timedOut = Boolean(!resolvedLegal && !supplementalCompleted);
       } catch (legalErr) {
         console.warn('Legal documents discovery error:', legalErr?.message || String(legalErr));
         legalDocuments = {
@@ -3937,12 +4094,12 @@ class UniversalApiCrawler {
         }
       }
 
-      const cleanHostname = SubdomainScanner.canonicalize(hostname);
-      if (cleanHostname) {
-        liveSubdomainsSet.add(cleanHostname);
-        if (!subSeenPreserve.has(cleanHostname)) {
-          subSeenPreserve.add(cleanHostname);
-          discoveredSubdomainsList.unshift(cleanHostname);
+      const cleanHostnameFinal = SubdomainScanner.canonicalize(hostname);
+      if (cleanHostnameFinal) {
+        liveSubdomainsSet.add(cleanHostnameFinal);
+        if (!subSeenPreserve.has(cleanHostnameFinal)) {
+          subSeenPreserve.add(cleanHostnameFinal);
+          discoveredSubdomainsList.unshift(cleanHostnameFinal);
         }
       }
       if (apexDomain) {
@@ -3961,29 +4118,26 @@ class UniversalApiCrawler {
         }
       }
 
-      const statusMap = {};
-      const liveSet = new Set();
-      const historicalSet = new Set();
-
+      const liveList = [];
+      const historicalList = [];
       for (const s of discoveredSubdomainsList) {
-        const isLive = liveSubdomainsSet.has(s) || (cached && cached.has(s));
-        if (isLive) {
-          statusMap[s] = 'live';
-          liveSet.add(s);
+        if (liveSubdomainsSet.has(s) || (cached && cached.has(s))) {
+          liveList.push(s);
         } else {
-          statusMap[s] = 'historical';
-          historicalSet.add(s);
+          historicalList.push(s);
         }
       }
 
-      const liveList = Array.from(liveSet);
-      const historicalList = Array.from(historicalSet);
-      const sortedLive = liveList.sort((a, b) => a === cleanHostname ? -1 : b === cleanHostname ? 1 : a === apexDomain ? -1 : b === apexDomain ? 1 : a.localeCompare(b));
-      const sortedHistorical = historicalList.sort((a, b) => a.localeCompare(b));
-      const deterministicSubdomains = [...sortedLive, ...sortedHistorical];
+      const compareSubs = (a, b) => (a === cleanHostnameFinal ? -1 : b === cleanHostnameFinal ? 1 : a === apexDomain ? -1 : b === apexDomain ? 1 : (a < b ? -1 : a > b ? 1 : 0));
+      const sortedLive = liveList.sort(compareSubs);
+      const sortedHistorical = historicalList.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
-      // Late Synchronization: Guarantee every verified live subdomain has exactly ONE root service route (never double-counting /<prefix> + //<sub>/)
-      if (isMultiSubdomainArchitecture || (discoveredSubdomainsList.length >= 3 && genuineScrapedApis.length < 50)) {
+      const exactTotalSubsCount = sortedLive.length + sortedHistorical.length;
+      const exactLiveSubsCount = sortedLive.length;
+      const exactHistSubsCount = sortedHistorical.length;
+
+      // Late Synchronization: Guarantee discovered live service subdomains have a root route (never duplicating /<prefix> + //<sub>/, and bounded on ultra-mega domains)
+      if ((isMultiSubdomainArchitecture || (discoveredSubdomainsList.length >= 3 && genuineScrapedApis.length < 50)) && registeredServiceMeshSubdomains.size < MAX_SYNTHESIZED_SUBDOMAINS) {
         const existingSubdomainsWithRoutes = new Set(registeredServiceMeshSubdomains);
         for (const mappedSub of endpointSubdomainMap.values()) {
           if (mappedSub) existingSubdomainsWithRoutes.add(String(mappedSub).trim().replace(/\.$/, '').toLowerCase());
@@ -3996,14 +4150,24 @@ class UniversalApiCrawler {
         }
         const lateInfraPrefixes = new Set(['autoconfig', 'autodiscover', 'ftp', 'mail', 'webmail', 'cpanel', 'whm', 'ns', 'dns', 'mx', 'smtp', 'pop', 'imap', 'sip', 'lyncdiscover', 'kp']);
         let addedLateRoutes = false;
-        for (const lsRaw of sortedLive) {
+        let synthCount = registeredServiceMeshSubdomains.size;
+        const latePool = sortedLive.length > MAX_SYNTHESIZED_SUBDOMAINS
+          ? sortedLive.slice().sort((a, b) => {
+              const dA = a.split('.').length;
+              const dB = b.split('.').length;
+              return dA !== dB ? dA - dB : (a < b ? -1 : a > b ? 1 : 0);
+            })
+          : sortedLive;
+        for (const lsRaw of latePool) {
+          if (synthCount >= MAX_SYNTHESIZED_SUBDOMAINS) break;
           const ls = String(lsRaw || '').trim().replace(/\.$/, '').toLowerCase();
-          if (!ls || ls === cleanHostname.toLowerCase() || ls === apexDomain.toLowerCase() || ls === `www.${apexDomain.toLowerCase()}`) continue;
+          if (!ls || ls === cleanHostnameFinal.toLowerCase() || ls === apexLower || ls === wwwApexLower) continue;
           // Skip if this subdomain already has a route registered (e.g. /<prefix> or //<sub>/) — eliminates duplicate root counting
           if (existingSubdomainsWithRoutes.has(ls)) continue;
           const lPrefix = ls.split('.')[0];
           if (lateInfraPrefixes.has(lPrefix) || /^\d+[-_.]/.test(lPrefix) || lPrefix.length < 2 || lPrefix.includes('spfm') || lPrefix.includes('domainkey') || (/^[a-f0-9]{12,}$/i.test(lPrefix) && /\d/.test(lPrefix)) || ls.includes('._')) continue;
           if (/^\d+$/.test(lPrefix) || /^\d+[a-z]+$/i.test(lPrefix)) continue;
+          if (sortedLive.length > 2000 && /\.(?:infra|ivr|cos|dog|gcc|mediapaas|prd|prod)\./.test(ls)) continue;
 
           const rootRoute = `//${ls}/`;
           if (!paths[rootRoute]) {
@@ -4030,12 +4194,12 @@ class UniversalApiCrawler {
             allEndpoints.set(rootRoute, new Set(['GET', 'POST']));
             endpointSubdomainMap.set(rootRoute, ls);
             existingSubdomainsWithRoutes.add(ls);
+            synthCount++;
             addedLateRoutes = true;
           }
         }
         if (addedLateRoutes) {
           openApiSpec.paths = paths;
-          openApiSpec['x-subdomains'] = deterministicSubdomains;
           let finalOpsCount = 0;
           for (const mSet of allEndpoints.values()) {
             finalOpsCount += mSet.size > 0 ? mSet.size : 1;
@@ -4047,6 +4211,17 @@ class UniversalApiCrawler {
         }
       }
 
+      // Preserve 100% of all discovered live & historical subdomains (zero truncation!)
+      // On large sets (> 2500), omit repeating 170k+ keys in subdomainStatusMap & x-subdomains so payloads stay lean
+      const payloadLive = sortedLive;
+      const payloadHist = sortedHistorical;
+      const deterministicSubdomains = exactTotalSubsCount > 2500 ? [] : [...payloadLive, ...payloadHist];
+      const statusMap = {};
+      if (exactTotalSubsCount <= 2500) {
+        for (const h of payloadLive) statusMap[h] = 'live';
+        for (const h of payloadHist) statusMap[h] = 'historical';
+      }
+
       return {
         projectName,
         openApiSpec,
@@ -4054,14 +4229,14 @@ class UniversalApiCrawler {
         techStack,
         cloudProvider: techStack.cloudProvider,
         legalDocuments,
-        subdomains: deterministicSubdomains,
-        liveSubdomains: sortedLive,
-        historicalSubdomains: sortedHistorical,
+        subdomains: deterministicSubdomains.length > 0 ? deterministicSubdomains : [...payloadLive, ...payloadHist],
+        liveSubdomains: payloadLive,
+        historicalSubdomains: payloadHist,
         subdomainStatusMap: statusMap,
         subdomainCounts: {
-          total: deterministicSubdomains.length,
-          live: sortedLive.length,
-          historical: sortedHistorical.length
+          total: exactTotalSubsCount,
+          live: exactLiveSubsCount,
+          historical: exactHistSubsCount
         },
         telemetry: {
           targetUrl,
@@ -4090,15 +4265,15 @@ class UniversalApiCrawler {
             },
             lazyLoadedCount: lazyCount
           },
-          backendDomains: Array.from(backendDomains).sort(),
+          backendDomains: Array.from(backendDomains).slice(0, 500).sort(),
           subdomains: deterministicSubdomains,
-          liveSubdomains: sortedLive,
-          historicalSubdomains: sortedHistorical,
+          liveSubdomains: payloadLive,
+          historicalSubdomains: payloadHist,
           subdomainStatusMap: statusMap,
           subdomainCounts: {
-            total: deterministicSubdomains.length,
-            live: sortedLive.length,
-            historical: sortedHistorical.length
+            total: exactTotalSubsCount,
+            live: exactLiveSubsCount,
+            historical: exactHistSubsCount
           },
           entitiesCount: 0,
           frameworksDetected: Array.from(frameworksDetected),
@@ -8384,7 +8559,9 @@ class UniversalApiCrawler {
     scriptContents = new Map(),
     allowStatutoryFallback = true,
     skipHomeRelay = false,
-    directOriginTimedOut = false
+    directOriginTimedOut = false,
+    skipPrivacy = false,
+    skipTerms = false
   }) {
     const discoveredPrivacyUrls = new Set();
     const discoveredTermsUrls = new Set();
@@ -8696,13 +8873,27 @@ class UniversalApiCrawler {
 
     harvestLinksFromHtml(html, effectiveDocBase);
 
-    // Pre-harvest fallback ONLY when initial HTML is genuinely empty or WAF-challenged (never on live Angular/React SPA shells or when caller already tried relay)
-    if (!skipHomeRelay && (discoveredPrivacyUrls.size === 0 || discoveredTermsUrls.size === 0) && origin && (!html || html.trim().length < 300 || this.isFirewallBlocked({ status: 200, text: html }))) {
+    // Pre-harvest fallback when initial HTML is empty, WAF-challenged, or a client-rendered SPA shell lacking footer links
+    const htmlStr = typeof html === 'string' ? html : '';
+    const strippedHomeWords = htmlStr
+      ? htmlStr
+          .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+          .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+          .replace(/<[^>]+>/g, ' ')
+          .split(/\s+/)
+          .filter(Boolean).length
+      : 0;
+    const isSpaHomeShell = Boolean(
+      htmlStr &&
+      strippedHomeWords < 140 &&
+      /(?:id=["'](?:root|app|__next|__nuxt|svelte|main)["']|<app-root\b|__NEXT_DATA__|__NUXT__|<main><\/main>)/i.test(htmlStr)
+    );
+    if (!skipHomeRelay && (discoveredPrivacyUrls.size === 0 || discoveredTermsUrls.size === 0) && origin && (!htmlStr || htmlStr.trim().length < 300 || this.isFirewallBlocked({ status: 200, text: htmlStr }) || isSpaHomeShell)) {
       try {
         const homeTargetUrl = (targetUrl || origin).replace(/^http:\/\//i, 'https://');
         const homeRelayUrl = `https://r.jina.ai/${homeTargetUrl}`;
         const homeRelayRes = await this.safeFetch(homeRelayUrl, {
-          timeout: 7000,
+          timeout: 5500,
           customHeaders: this.getRelayHeaders()
         });
         let harvestedFromRelay = false;
@@ -9860,10 +10051,12 @@ class UniversalApiCrawler {
             r && r.status === 0 && /timed out/i.test(r.statusText || '') &&
             (skipHomeRelay || sawFirewallBlock || (html && html.length > 300))
           );
+          const isTopCanonicalSpaCandidate = Boolean(isSpaEmptyShell && scoreCandidate(u) >= 150 && (spaShellHitsByHost.get(uHost) || 0) <= 3);
           const isActivelyChallenged = Boolean(
             r && (
               (r.status > 0 && (
                 (isExplicitUrl(u) && r.status === 200) ||
+                isTopCanonicalSpaCandidate ||
                 [202, 403, 429, 503].includes(r.status) ||
                 (r.status === 200 && this.isFirewallBlocked(r))
               )) ||
@@ -10269,8 +10462,8 @@ class UniversalApiCrawler {
 
     // Step 1: Concurrently probe live candidate URLs for both Privacy Policy and Terms of Service
     const [pRes, tRes] = await Promise.all([
-      tryFetchCandidates(privacyCandidates, 'privacy', 'Privacy Policy'),
-      tryFetchCandidates(termsCandidates, 'terms', 'Terms of Service')
+      skipPrivacy ? Promise.resolve({ doc: null, sawFirewallBlock: false }) : tryFetchCandidates(privacyCandidates, 'privacy', 'Privacy Policy'),
+      skipTerms ? Promise.resolve({ doc: null, sawFirewallBlock: false }) : tryFetchCandidates(termsCandidates, 'terms', 'Terms of Service')
     ]);
     let privacyPolicy = pRes?.doc || null;
     let termsOfService = tRes?.doc || null;
@@ -10280,7 +10473,7 @@ class UniversalApiCrawler {
     let termsFirewallBlocked = Boolean(tRes?.sawFirewallBlock);
 
     // Cross-link check: If privacy was found, newly harvested links might be in discoveredTermsUrls
-    if (!termsOfService && discoveredTermsUrls.size > 0) {
+    if (!skipTerms && !termsOfService && discoveredTermsUrls.size > 0) {
       const updatedTermsCandidates = Array.from(discoveredTermsUrls);
       const retryT = await tryFetchCandidates(updatedTermsCandidates, 'terms', 'Terms of Service');
       termsOfService = retryT?.doc || null;
@@ -10288,7 +10481,7 @@ class UniversalApiCrawler {
     }
 
     // If terms was found first and privacy wasn't, check if terms page linked to privacy
-    if (!privacyPolicy && discoveredPrivacyUrls.size > 0) {
+    if (!skipPrivacy && !privacyPolicy && discoveredPrivacyUrls.size > 0) {
       const freshPrivacyCandidates = Array.from(discoveredPrivacyUrls);
       const retryP = await tryFetchCandidates(freshPrivacyCandidates, 'privacy', 'Privacy Policy');
       privacyPolicy = retryP?.doc || null;
@@ -10298,7 +10491,7 @@ class UniversalApiCrawler {
     // Step 1.5: SPA Client-Side Legal Document Discovery Engine
     // Runs BEFORE any external third-party vendor fallback so first-party SPA policies always win
     // (e.g. bcbuzz.org/terms-of-service wins over third-party vendor graphy.com/legal/terms/).
-    if (!privacyPolicy || !termsOfService) {
+    if ((!skipPrivacy && !privacyPolicy) || (!skipTerms && !termsOfService)) {
       const spaDocs = await this.extractSpaLegalDocuments({
         html,
         origin,
@@ -10309,19 +10502,19 @@ class UniversalApiCrawler {
         scriptContents: scriptContents || new Map(),
         discoveredScriptUrls: discoveredScriptUrls || new Set()
       });
-      if (!privacyPolicy && spaDocs.privacyPolicy) {
+      if (!skipPrivacy && !privacyPolicy && spaDocs.privacyPolicy) {
         privacyPolicy = spaDocs.privacyPolicy;
       }
-      if (!termsOfService && spaDocs.termsOfService) {
+      if (!skipTerms && !termsOfService && spaDocs.termsOfService) {
         termsOfService = spaDocs.termsOfService;
       }
     }
 
     // Only accept external third-party link if NO first-party HTML, convention, or SPA policy was discovered
-    if (!privacyPolicy && externalPrivacyFallback) {
+    if (!skipPrivacy && !privacyPolicy && externalPrivacyFallback) {
       privacyPolicy = externalPrivacyFallback;
     }
-    if (!termsOfService && externalTermsFallback) {
+    if (!skipTerms && !termsOfService && externalTermsFallback) {
       termsOfService = externalTermsFallback;
     }
 
@@ -10342,14 +10535,14 @@ class UniversalApiCrawler {
     const termsRetrievalStatus = termsOfService ? 'live' : (termsFirewallBlocked ? 'firewall_blocked' : 'not_found');
 
     // Step 1.6: Statutory Baseline Legal Document Synthesis Engine (annotated with real retrieval status & discovered URL)
-    if (allowStatutoryFallback && (!privacyPolicy || !termsOfService)) {
+    if (allowStatutoryFallback && ((!skipPrivacy && !privacyPolicy) || (!skipTerms && !termsOfService))) {
       const statutoryDocs = this.generateStatutoryLegalDocuments({
         html,
         origin,
         targetUrl,
         projectName
       });
-      if (!privacyPolicy && statutoryDocs.privacyPolicy) {
+      if (!skipPrivacy && !privacyPolicy && statutoryDocs.privacyPolicy) {
         const realPrivacyPath = bestDiscoveredPrivacyUrl
           ? (() => { try { const uo = new URL(bestDiscoveredPrivacyUrl); return `${uo.pathname}${uo.search}`; } catch { return bestDiscoveredPrivacyUrl; } })()
           : null;
@@ -10362,7 +10555,7 @@ class UniversalApiCrawler {
           discoveredUrl: bestDiscoveredPrivacyUrl
         };
       }
-      if (!termsOfService && statutoryDocs.termsOfService) {
+      if (!skipTerms && !termsOfService && statutoryDocs.termsOfService) {
         const realTermsPath = bestDiscoveredTermsUrl
           ? (() => { try { const uo = new URL(bestDiscoveredTermsUrl); return `${uo.pathname}${uo.search}`; } catch { return bestDiscoveredTermsUrl; } })()
           : null;
@@ -10534,10 +10727,13 @@ class UniversalApiCrawler {
         return (bLegal + bPrimary) - (aLegal + aPrimary);
       });
 
-      // Probe candidate first-party bundle scripts (dynamically enqueueing any lazy legal chunks referenced in entry bundles)
-      const scriptQueue = sortedScripts.slice(0, 10);
+      // Inspect all in-memory cached scripts first (zero network cost) plus up to 10 network-fetched scripts
+      const cachedScripts = sortedScripts.filter(su => Boolean(scriptContents?.get?.(su)));
+      const uncachedScripts = sortedScripts.filter(su => !scriptContents?.get?.(su)).slice(0, 10);
+      const scriptQueue = Array.from(new Set([...cachedScripts, ...uncachedScripts]));
       const inspectedScripts = new Set();
-      while (scriptQueue.length > 0 && inspectedScripts.size < 14) {
+      let networkFetchCount = 0;
+      while (scriptQueue.length > 0 && networkFetchCount < 14) {
         if (privacyPolicy && termsOfService) break;
         const sUrl = scriptQueue.shift();
         if (!sUrl || inspectedScripts.has(sUrl)) continue;
@@ -10545,6 +10741,7 @@ class UniversalApiCrawler {
 
         let jsCode = scriptContents?.get?.(sUrl);
         if (!jsCode) {
+          networkFetchCount++;
           const fetchRes = await this.safeFetch(sUrl, { timeout: 10000, customHeaders, context: 'script', origin });
           if (fetchRes.ok && fetchRes.text) {
             jsCode = fetchRes.text;

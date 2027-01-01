@@ -20,33 +20,33 @@ const webCrawlerProfile = {
   isServerless: true,
 
   // Chunk crawling budget - deep, exhaustive traversal in cloud functions (safe margin inside Vercel 60s maxDuration)
-  maxChunks: 1200,
-  maxCrawlDurationMs: 40000,
+  maxChunks: 950,
+  maxCrawlDurationMs: 38000,
   concurrency: 60,
 
-  // Subdomain discovery & verification limits (supports 1,000 - 100,000+ candidates without premature truncation)
-  dnsLookupConcurrency: 220,
-  candidateTimeout: 750,
-  subdomainValidationTimeout: 20000,
-  subdomainCandidateLimit: 500000,
+  // Subdomain discovery & verification limits (high-throughput priority-ordered DNS checks within Vercel 60s maxDuration)
+  dnsLookupConcurrency: 360,
+  candidateTimeout: 500,
+  subdomainValidationTimeout: 13000,
+  subdomainCandidateLimit: 120000,
   activeDnsPrefixes: 950,
 
   // Passive reconnaissance timeouts (concurrent parallel execution — calibrated for Vercel 60s maxDuration safety)
-  subdomainCenterTimeout: 15000,
-  alienVaultTimeout: 8000,
-  certSpotterPages: 22,
+  subdomainCenterTimeout: 13000,
+  alienVaultTimeout: 7500,
+  certSpotterPages: 20,
   certSpotterTimeout: 8000,
-  crtShTimeout: 15000,
-  hackerTargetTimeout: 3000,
-  rapidDnsTimeout: 7500,
-  chaosTimeout: 9000,
+  crtShTimeout: 12000,
+  hackerTargetTimeout: 3500,
+  rapidDnsTimeout: 7000,
+  chaosTimeout: 8500,
   urlScanTimeout: 7000,
 
   // Stage budget calculators (ensures local/production parity safely within Vercel's 60s maxDuration)
-  canRunPhase2: (elapsed) => elapsed < 34000,
-  canRunGatewayProbes: (elapsed) => elapsed < 36000,
-  maxLegalWaitMs: (elapsed) => Math.max(8000, 42000 - elapsed),
-  maxSubdomainBudgetMs: (elapsed) => Math.max(14000, Math.min(20000, 38000 - elapsed))
+  canRunPhase2: (elapsed) => elapsed < 26000,
+  canRunGatewayProbes: (elapsed) => elapsed < 30000,
+  maxLegalWaitMs: (elapsed) => Math.max(2000, Math.min(9000, 38000 - elapsed)),
+  maxSubdomainBudgetMs: (elapsed) => Math.max(10000, Math.min(18000, 36000 - elapsed))
 };
 
 module.exports = webCrawlerProfile;

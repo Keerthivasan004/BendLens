@@ -12,6 +12,12 @@ import BlastRadiusSimulator from '@/components/BlastRadiusSimulator';
 import ExportModal from '@/components/ExportModal';
 import ApiFlowModal from '@/components/ApiFlowModal';
 import { getAnalysisData, saveAnalysisData } from '@/lib/storageHelper';
+import {
+  hasCompleteLiveLegalDocs,
+  hydrateLegalDocumentsClient,
+  applyLegalDocumentsToAnalysis,
+  isWebTargetUrl
+} from '@/lib/legalClientHelper';
 import { ArrowLeft, RefreshCw, AlertCircle, Layers, FolderSearch, Clock, Timer } from 'lucide-react';
 
 export default function LensDashboard() {
@@ -28,6 +34,17 @@ export default function LensDashboard() {
   const [theme, setTheme] = useState('dark');
   const [isLocalApp, setIsLocalApp] = useState(true);
   const [rescanElapsedTime, setRescanElapsedTime] = useState(0);
+  const [isSyncingLegal, setIsSyncingLegal] = useState(false);
+
+  const handleLegalDocumentsUpdated = (updatedLegal) => {
+    if (!updatedLegal) return;
+    setAnalysisData((prev) => {
+      if (!prev) return prev;
+      const next = applyLegalDocumentsToAnalysis(prev, updatedLegal);
+      saveAnalysisData(next).catch(() => {});
+      return next;
+    });
+  };
 
   const formatTimer = (seconds) => {
     if (!seconds && seconds !== 0) return '00:00.0';
@@ -80,9 +97,33 @@ export default function LensDashboard() {
         if (!isMounted) return;
         if (sessionData) {
           setAnalysisData(sessionData);
-          setCurrentPath(sessionData.projectPath || sessionData.targetUrl || sessionData.projectName || '');
+          const resolvedSessionPath = sessionData.projectPath || sessionData.targetUrl || sessionData.projectName || '';
+          setCurrentPath(resolvedSessionPath);
           if (sessionData.isUrlCrawl || sessionData.crawlerTelemetry || sessionData.schema?.tables?.length === 0) {
             setActiveDiagramTab('apiFlow');
+          }
+          const sessionStrategy = sessionData.crawlerTelemetry?.discoveryStrategy || '';
+          const sessionUrl = sessionData.targetUrl || sessionData.crawlerTelemetry?.targetUrl || sessionData.projectPath || '';
+          const sessionLegal = sessionData.legalDocuments || sessionData.crawlerTelemetry?.legalDocuments || null;
+          if (
+            (sessionData.isUrlCrawl || sessionData.crawlerTelemetry) &&
+            sessionStrategy !== 'direct_postman_collection' &&
+            sessionStrategy !== 'live_api_endpoint' &&
+            isWebTargetUrl(sessionUrl) &&
+            !hasCompleteLiveLegalDocs(sessionLegal)
+          ) {
+            setIsSyncingLegal(true);
+            hydrateLegalDocumentsClient(sessionUrl, sessionLegal, {
+              skipServerApi: Boolean(sessionLegal && !sessionLegal.timedOut),
+              browserTimeoutMs: 9000
+            }).then(({ legalDocuments: hydratedLegal, upgraded }) => {
+              if (!isMounted) return;
+              if (upgraded && hydratedLegal) {
+                handleLegalDocumentsUpdated(hydratedLegal);
+              }
+            }).catch(() => {}).finally(() => {
+              if (isMounted) setIsSyncingLegal(false);
+            });
           }
           return;
         }
@@ -226,6 +267,31 @@ export default function LensDashboard() {
             if (!result.data.personas.developer.legalDocuments) result.data.personas.developer.legalDocuments = result.data.legalDocuments;
             if (!result.data.personas.developer.crawlerTelemetry) result.data.personas.developer.crawlerTelemetry = result.data.crawlerTelemetry;
           }
+
+          const crawlStrategy = result.data.crawlerTelemetry?.discoveryStrategy || '';
+          const crawlTarget = result.data.targetUrl || result.data.projectPath || (isRemoteUrl ? normalizedRemote : '');
+          const currentLegal = result.data.legalDocuments || result.data.crawlerTelemetry?.legalDocuments || null;
+          if (
+            (result.data.isUrlCrawl || isRemoteUrl) &&
+            crawlStrategy !== 'direct_postman_collection' &&
+            crawlStrategy !== 'live_api_endpoint' &&
+            isWebTargetUrl(crawlTarget) &&
+            !hasCompleteLiveLegalDocs(currentLegal)
+          ) {
+            try {
+              const { legalDocuments: hydratedLegal } = await hydrateLegalDocumentsClient(
+                crawlTarget,
+                currentLegal,
+                {
+                  skipServerApi: Boolean(currentLegal && !currentLegal.timedOut),
+                  browserTimeoutMs: 8500
+                }
+              );
+              if (hydratedLegal) {
+                result.data = applyLegalDocumentsToAnalysis(result.data, hydratedLegal);
+              }
+            } catch { }
+          }
         }
         setAnalysisData(result.data);
         const resolvedPath = isRemoteUrl 
@@ -352,6 +418,8 @@ export default function LensDashboard() {
         onLoadSample={loadSampleProject}
         onExport={() => setIsExportOpen(true)}
         isLoading={isLoading}
+        isSyncingLegal={isSyncingLegal}
+        onLegalDocumentsUpdated={handleLegalDocumentsUpdated}
         analysisData={analysisData}
         currentPath={currentPath}
         setCurrentPath={setCurrentPath}
@@ -498,6 +566,8 @@ export default function LensDashboard() {
                 data={analysisData.personas?.developer}
                 rawAnalysisData={analysisData}
                 isUrlScan={isUrlScan}
+                isSyncingLegal={isSyncingLegal}
+                onLegalDocumentsUpdated={handleLegalDocumentsUpdated}
                 onSelectForImpact={handleSelectForImpact}
               />
             )}

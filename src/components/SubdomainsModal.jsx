@@ -63,15 +63,15 @@ export default function SubdomainsModal({ isOpen, onClose, analysisData }) {
     });
 
     if (sortBy === 'name_asc') {
-      list = [...list].sort((a, b) => a.localeCompare(b));
+      list = [...list].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     } else if (sortBy === 'name_desc') {
-      list = [...list].sort((a, b) => b.localeCompare(a));
+      list = [...list].sort((a, b) => (b < a ? -1 : b > a ? 1 : 0));
     } else if (sortBy === 'endpoints_desc') {
       list = [...list].sort((a, b) => {
         const epA = inventory.endpointCounts[a] || 0;
         const epB = inventory.endpointCounts[b] || 0;
         if (epB !== epA) return epB - epA;
-        return a.localeCompare(b);
+        return a < b ? -1 : a > b ? 1 : 0;
       });
     }
 

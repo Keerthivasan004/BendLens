@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import ProjectAnalyzer from '@/lib/analyzer';
 import UniversalApiCrawler from '@/lib/universalApiCrawler';
+import { finalizeCrawlResultPayload, buildCompressedJsonResponse } from '@/lib/apiResponseHelper';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
@@ -9,26 +10,6 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
 
 const HISTORY_FILE = path.join(os.tmpdir(), '.bendlens_history.json');
-
-function safeResponseJson(data) {
-  const ancestors = [];
-  try {
-    return JSON.parse(JSON.stringify(data, function (key, value) {
-      if (typeof value === 'object' && value !== null) {
-        while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
-          ancestors.pop();
-        }
-        if (ancestors.includes(value)) {
-          return undefined;
-        }
-        ancestors.push(value);
-      }
-      return value;
-    }));
-  } catch {
-    return data;
-  }
-}
 
 function saveToHistory(result) {
   try {
@@ -115,12 +96,12 @@ export async function POST(request) {
     result.targetUrl = targetUrl;
     result.openApiSpec = crawlResult.openApiSpec;
     result.crawlerTelemetry = crawlResult.telemetry;
-    result.subdomains = crawlResult.telemetry?.subdomains || crawlResult.subdomains || result.subdomains || [];
+    result.subdomains = (crawlResult.telemetry?.subdomains?.length ? crawlResult.telemetry.subdomains : null) || crawlResult.subdomains || result.subdomains || [];
     result.liveSubdomains = crawlResult.telemetry?.liveSubdomains || crawlResult.liveSubdomains || [];
     result.historicalSubdomains = crawlResult.telemetry?.historicalSubdomains || crawlResult.historicalSubdomains || [];
     result.subdomainStatusMap = crawlResult.telemetry?.subdomainStatusMap || crawlResult.subdomainStatusMap || {};
     result.subdomainCounts = crawlResult.telemetry?.subdomainCounts || {
-      total: result.subdomains.length,
+      total: result.liveSubdomains.length + result.historicalSubdomains.length || result.subdomains.length,
       live: result.liveSubdomains.length,
       historical: result.historicalSubdomains.length
     };
@@ -164,85 +145,33 @@ export async function POST(request) {
       result.code.endpoints = derived;
       if (result.code.stats) result.code.stats.totalEndpoints = derived.length;
     }
-    if (result.openApiSpec?.paths && Object.keys(result.openApiSpec.paths).length > 500) {
-      const compactedPaths = {};
-      for (const [p, methodsObj] of Object.entries(result.openApiSpec.paths)) {
-        if (!methodsObj || typeof methodsObj !== 'object') continue;
-        compactedPaths[p] = {};
-        for (const [m, op] of Object.entries(methodsObj)) {
-          if (typeof op === 'object' && op !== null) {
-            compactedPaths[p][m] = {
-              summary: op.summary || op.description || '',
-              'x-subdomain': op['x-subdomain'] || null,
-              'x-discovery-scope': op['x-discovery-scope'] || undefined
-            };
-          } else {
-            compactedPaths[p][m] = op;
-          }
-        }
-      }
-      result.openApiSpec = {
-        ...result.openApiSpec,
-        paths: compactedPaths
-      };
-    }
-
-    // Avoid duplicating multi-megabyte endpoints arrays across telemetry and personas
-    if (result.crawlerTelemetry) {
-      delete result.crawlerTelemetry.endpoints;
-    }
-    if (crawlResult.telemetry) {
-      delete crawlResult.telemetry.endpoints;
-    }
-    if (result.code?.endpoints) {
-      result.endpoints = result.code.endpoints;
-    }
-    if (!crawlResult.sqlSchema) {
-      result.schema = { tables: [], relationships: [] };
-    }
-
-    const compactLegalDocs = result.legalDocuments ? {
-      hasLegalDocuments: Boolean(result.legalDocuments.hasLegalDocuments),
-      firewallBlocked: Boolean(result.legalDocuments.firewallBlocked),
-      privacyRetrievalStatus: result.legalDocuments.privacyRetrievalStatus || undefined,
-      termsRetrievalStatus: result.legalDocuments.termsRetrievalStatus || undefined,
-      discoveredPrivacyUrl: result.legalDocuments.discoveredPrivacyUrl || null,
-      discoveredTermsUrl: result.legalDocuments.discoveredTermsUrl || null,
-      policiesCount: result.legalDocuments.policiesCount || result.legalDocuments.policies?.length || 0,
-      policyHubUrls: result.legalDocuments.policyHubUrls || [],
-      privacyPolicy: result.legalDocuments.privacyPolicy ? { ...result.legalDocuments.privacyPolicy, content: undefined } : null,
-      termsOfService: result.legalDocuments.termsOfService ? { ...result.legalDocuments.termsOfService, content: undefined } : null,
-      policies: Array.isArray(result.legalDocuments.policies)
-        ? result.legalDocuments.policies.map(p => ({ ...p, content: null }))
+    const compactLegalDocs = (ld) => ld ? {
+      hasLegalDocuments: Boolean(ld.hasLegalDocuments),
+      firewallBlocked: Boolean(ld.firewallBlocked),
+      privacyRetrievalStatus: ld.privacyRetrievalStatus || undefined,
+      termsRetrievalStatus: ld.termsRetrievalStatus || undefined,
+      discoveredPrivacyUrl: ld.discoveredPrivacyUrl || null,
+      discoveredTermsUrl: ld.discoveredTermsUrl || null,
+      policiesCount: ld.policiesCount || ld.policies?.length || 0,
+      policyHubUrls: ld.policyHubUrls || [],
+      privacyPolicy: ld.privacyPolicy ? { ...ld.privacyPolicy, content: undefined } : null,
+      termsOfService: ld.termsOfService ? { ...ld.termsOfService, content: undefined } : null,
+      policies: Array.isArray(ld.policies)
+        ? ld.policies.map(p => ({ ...p, content: null }))
         : []
     } : null;
 
-    if (result.personas?.developer) {
-      result.personas.developer.techStack = result.techStack;
-      result.personas.developer.cloudProvider = result.cloudProvider;
-      result.personas.developer.legalDocuments = compactLegalDocs;
-      result.personas.developer.crawlerTelemetry = result.crawlerTelemetry;
+    if (!crawlResult.sqlSchema) {
+      result.schema = { tables: [], relationships: [] };
     }
-    if (result.personas?.manager) {
-      result.personas.manager.techStack = result.techStack;
-      result.personas.manager.cloudProvider = result.cloudProvider;
-      result.personas.manager.legalDocuments = compactLegalDocs;
-    }
-    if (result.personas?.business) {
-      result.personas.business.techStack = result.techStack;
-      result.personas.business.cloudProvider = result.cloudProvider;
-      result.personas.business.legalDocuments = compactLegalDocs;
-    }
+    finalizeCrawlResultPayload(result, crawlResult, compactLegalDocs);
 
     saveToHistory(result);
 
-    return NextResponse.json(safeResponseJson({
+    return buildCompressedJsonResponse(request, {
       success: true,
-      data: result,
-      telemetry: crawlResult.telemetry,
-      techStack: result.techStack,
-      cloudProvider: result.cloudProvider
-    }));
+      data: result
+    });
   } catch (error) {
     console.error('Universal Crawler Route Error:', error);
     return NextResponse.json(

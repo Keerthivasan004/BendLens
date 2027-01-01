@@ -186,6 +186,8 @@ const LEGACY_PERIMETER_CACHE_FILE = path.join(os.tmpdir(), '.bendlens_perimeter_
 const PERIMETER_CACHE_FILE = isServerlessEnv
   ? LEGACY_PERIMETER_CACHE_FILE
   : path.join(os.homedir(), '.bendlens', 'perimeter_cache.json');
+const PERIMETER_CACHE_GZ_FILE = `${PERIMETER_CACHE_FILE}.gz`;
+const LEGACY_PERIMETER_CACHE_GZ_FILE = `${LEGACY_PERIMETER_CACHE_FILE}.gz`;
 
 function sanitizeCandidateHost(item) {
   if (!item || typeof item !== 'string') return null;
@@ -206,11 +208,18 @@ function loadDiskPerimeterCache() {
   const allCandidatesCache = new Map();
 
   try {
-    const readPath = fs.existsSync(PERIMETER_CACHE_FILE)
-      ? PERIMETER_CACHE_FILE
-      : (fs.existsSync(LEGACY_PERIMETER_CACHE_FILE) ? LEGACY_PERIMETER_CACHE_FILE : null);
-    if (readPath) {
-      const data = JSON.parse(fs.readFileSync(readPath, 'utf8'));
+    let rawJson = null;
+    if (fs.existsSync(PERIMETER_CACHE_GZ_FILE)) {
+      rawJson = zlib.gunzipSync(fs.readFileSync(PERIMETER_CACHE_GZ_FILE)).toString('utf8');
+    } else if (fs.existsSync(LEGACY_PERIMETER_CACHE_GZ_FILE)) {
+      rawJson = zlib.gunzipSync(fs.readFileSync(LEGACY_PERIMETER_CACHE_GZ_FILE)).toString('utf8');
+    } else if (fs.existsSync(PERIMETER_CACHE_FILE)) {
+      rawJson = fs.readFileSync(PERIMETER_CACHE_FILE, 'utf8');
+    } else if (fs.existsSync(LEGACY_PERIMETER_CACHE_FILE)) {
+      rawJson = fs.readFileSync(LEGACY_PERIMETER_CACHE_FILE, 'utf8');
+    }
+    if (rawJson) {
+      const data = JSON.parse(rawJson);
       if (data && typeof data === 'object') {
         for (const [k, v] of Object.entries(data)) {
           const liveSet = new Set();
@@ -267,36 +276,33 @@ function loadDiskPerimeterCache() {
   return perimeterCache;
 }
 
-function saveDiskPerimeterCache(perimeterCache, historicalCache = null, allCandidatesCache = null) {
+function saveDiskPerimeterCache(perimeterCache, historicalCache = null) {
   try {
     if (!perimeterCache || !(perimeterCache instanceof Map)) return;
     const hCache = historicalCache || SubdomainScanner.historicalCache || perimeterCache.historicalCache;
-    const aCache = allCandidatesCache || SubdomainScanner.allCandidatesCache || perimeterCache.allCandidatesCache;
     const obj = {};
     const allApexes = new Set([
       ...perimeterCache.keys(),
-      ...(hCache ? hCache.keys() : []),
-      ...(aCache ? aCache.keys() : [])
+      ...(hCache ? hCache.keys() : [])
     ]);
 
+    // Store compact lossless { live, historical } gzipped so zero subdomains are ever truncated across scans
     for (const apex of allApexes) {
-      const liveSet = perimeterCache.get(apex) || new Set();
-      const histSet = (hCache && hCache.get(apex)) || new Set();
-      const allSet = (aCache && aCache.get(apex)) || new Set([...liveSet, ...histSet]);
-
+      const liveArr = Array.from(perimeterCache.get(apex) || []);
+      const histArr = Array.from((hCache && hCache.get(apex)) || []);
       obj[apex] = {
-        live: Array.from(liveSet),
-        historical: Array.from(histSet),
-        all: Array.from(allSet)
+        live: liveArr,
+        historical: histArr
       };
     }
-    const cacheDir = path.dirname(PERIMETER_CACHE_FILE);
+    const cacheDir = path.dirname(PERIMETER_CACHE_GZ_FILE);
     if (!fs.existsSync(cacheDir)) {
       fs.mkdirSync(cacheDir, { recursive: true });
     }
-    const tmpFile = `${PERIMETER_CACHE_FILE}.tmp.${process.pid}`;
-    fs.writeFileSync(tmpFile, JSON.stringify(obj), 'utf8');
-    fs.renameSync(tmpFile, PERIMETER_CACHE_FILE);
+    const gzData = zlib.gzipSync(Buffer.from(JSON.stringify(obj), 'utf8'), { level: 1 });
+    const tmpFile = `${PERIMETER_CACHE_GZ_FILE}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpFile, gzData);
+    fs.renameSync(tmpFile, PERIMETER_CACHE_GZ_FILE);
   } catch (_err) { }
 }
 
@@ -622,9 +628,10 @@ class SubdomainScanner {
    * High-capacity reconnaissance returning 500-4,000+ active candidates with zero authentication.
    * Features multi-page sequential streaming and resilient exponential backoff for busy queues.
    */
-  static async getSubdomainCenterSubdomains(apexDomain, timeoutMs = 25000, onChunk = null) {
+  static async getSubdomainCenterSubdomains(apexDomain, timeoutMs = 18000, onChunk = null, isServerlessOverride = null) {
     if (!apexDomain) return [];
-    let effectiveBudget = Math.min(timeoutMs, isServerlessEnv ? 35000 : 60000);
+    const effectiveServerless = typeof isServerlessOverride === 'boolean' ? isServerlessOverride : isServerlessEnv;
+    let effectiveBudget = Math.min(timeoutMs, effectiveServerless ? 14000 : 22000);
     const startTime = Date.now();
     const discovered = new Set();
 
@@ -693,7 +700,7 @@ class SubdomainScanner {
     // to harvest mega-domain perimeters (1,900 - 16,000+ subdomains) without triggering 429 bursts.
     // Dynamically extend budget ONLY when actively streaming a mega-domain (>= 500 unique hits) so small domains stay fast.
     const shouldFetchMore = (Array.isArray(page1Items) && page1Items.length >= 100);
-    const maxPages = isServerlessEnv ? 35 : 60;
+    const maxPages = effectiveServerless ? 25 : 35;
     const step = sawRateLimit ? 2 : 3;
     const candidateBatches = [];
     if (shouldFetchMore) {
@@ -708,7 +715,7 @@ class SubdomainScanner {
     let consecutiveEmptyBatches = 0;
     for (const batch of candidateBatches) {
       if (discovered.size >= 500) {
-        effectiveBudget = Math.max(effectiveBudget, isServerlessEnv ? 15000 : 45000);
+        effectiveBudget = Math.max(effectiveBudget, effectiveServerless ? 13000 : 20000);
       }
       if (effectiveBudget - (Date.now() - startTime) < 1200) break;
       const beforeSize = discovered.size;
@@ -828,7 +835,7 @@ class SubdomainScanner {
           signal: AbortSignal.timeout(rem)
         });
         if (!zRes.ok) continue;
-        const maxZipBytes = isServerlessEnv ? 25 * 1024 * 1024 : 100 * 1024 * 1024;
+        const maxZipBytes = isServerlessEnv ? 35 * 1024 * 1024 : 120 * 1024 * 1024;
         const contentLen = Number(zRes.headers.get('content-length') || 0);
         if (contentLen > maxZipBytes) continue;
         const buf = Buffer.from(await zRes.arrayBuffer());
@@ -844,7 +851,6 @@ class SubdomainScanner {
             }
           }
         }
-        if (isServerlessEnv && discovered.size >= 500000) break;
       }
 
       return Array.from(discovered);
@@ -1123,7 +1129,7 @@ class SubdomainScanner {
       }
     });
 
-    const pages = [1, 2, 3, 4, 5, 6, 7, 8];
+    const pages = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     const results = await Promise.allSettled(pages.map(fetchPage));
     for (const r of results) {
       if (r.status === 'fulfilled' && Array.isArray(r.value)) {
@@ -1166,7 +1172,7 @@ class SubdomainScanner {
   static async getWaybackSubdomains(apexDomain, timeoutMs = 7000) {
     if (!apexDomain) return [];
     try {
-      const url = `https://web.archive.org/cdx/search/cdx?url=*.${encodeURIComponent(apexDomain)}/*&output=json&fl=original&collapse=urlkey&limit=1000`;
+      const url = `https://web.archive.org/cdx/search/cdx?url=*.${encodeURIComponent(apexDomain)}/*&output=json&fl=original&collapse=urlkey&limit=5000`;
       const res = await fetch(url, {
         headers: { 'User-Agent': 'Mozilla/5.0 BendLens/1.0', 'Accept': 'application/json' },
         signal: AbortSignal.timeout(timeoutMs)
@@ -1507,7 +1513,7 @@ class SubdomainScanner {
    * @param {boolean} returnDetails When true, returns { isLive: boolean, isNxDomain: boolean }
    * @returns {Promise<boolean|{isLive: boolean, isNxDomain: boolean}>}
    */
-  static async resolveHostMultiTier(host, timeoutMs = 1200, returnDetails = false, resolverOffset = 0) {
+  static async resolveHostMultiTier(host, timeoutMs = 1200, returnDetails = false, resolverOffset = 0, skipIpv6 = false) {
     if (!host) return returnDetails ? { isLive: false, isNxDomain: false } : false;
 
     const transport = await this.detectDnsTransport();
@@ -1595,6 +1601,11 @@ class SubdomainScanner {
               return resolve({ isLive: true, isNxDomain: false });
             }
             recordErr(err2);
+            if (skipIpv6) {
+              settled = true;
+              clearTimeout(timer);
+              return resolve({ isLive: false, isNxDomain: nxCount >= 1 });
+            }
             resolver.resolve6(host, (err3, addrs6) => {
               if (settled) return;
               settled = true;
@@ -1937,22 +1948,24 @@ class SubdomainScanner {
     }
     const confirmedDead = new Set();
     const profile = getCrawlerProfile(options);
-    const isServerlessEnv = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || profile.isServerless);
+    const effectiveServerless = Boolean(isServerlessEnv || profile.isServerless);
     const transport = await this.detectDnsTransport();
     const useDoH = transport === 'doh-cf' || transport === 'doh-google';
     // Adaptive concurrency based on candidate scale:
     // - Small/medium domains (<= 500): gentle DoH concurrency (24-30) avoids 429s across back-to-back scans
-    // - Large/Mega-domains (> 500 or > 2000): scale non-blocking UDP c-ares workers up to 200-260
+    // - Large/Mega-domains (> 500 or > 2000): scale non-blocking UDP c-ares workers up to 260
     const isMegaDomain = candidateSet.size > 500;
     const isUltraMegaDomain = candidateSet.size > 2000;
     const concurrency = useDoH
-      ? (isMegaDomain ? (isServerlessEnv ? 55 : 48) : (isServerlessEnv ? 30 : 24))
+      ? (isMegaDomain ? (effectiveServerless ? 55 : 48) : (effectiveServerless ? 30 : 24))
       : (isUltraMegaDomain
-        ? (isServerlessEnv ? 220 : 240)
-        : (isServerlessEnv
-          ? Math.min(profile.dnsLookupConcurrency || 200, 220)
-          : Math.min(profile.dnsLookupConcurrency || 180, 220)));
-    const candidateLimit = Math.max(profile.subdomainCandidateLimit || maxCandidates, isServerlessEnv ? 500000 : 1000000);
+        ? (effectiveServerless ? 360 : 400)
+        : (effectiveServerless
+          ? Math.min(profile.dnsLookupConcurrency || 320, 380)
+          : Math.min(profile.dnsLookupConcurrency || 320, 400)));
+    const candidateLimit = useDoH
+      ? (effectiveServerless ? 4000 : 6000)
+      : (profile.subdomainCandidateLimit || maxCandidates || 120000);
 
     const previouslyVerifiedLive = SubdomainScanner.perimeterCache?.get(apexDomain) || new Set();
     const hasLargeVerifiedCache = previouslyVerifiedLive.size >= 50;
@@ -1963,7 +1976,8 @@ class SubdomainScanner {
     }
 
     const isApiLikeHost = (h) => {
-      const p = (h || '').split('.')[0].toLowerCase();
+      const dotIdx = h.indexOf('.');
+      const p = (dotIdx === -1 ? h : h.slice(0, dotIdx)).toLowerCase();
       return p === 'api' || p === 'apis' || p.startsWith('api') || p.endsWith('-api') || p.endsWith('api') ||
         p === 'gateway' || p === 'apigw' || p === 'backend' || p === 'graphql' || p === 'gql' || p === 'rest' ||
         p === 'rpc' || p === 'grpc' || p === 'trpc' || p === 'ws' || p === 'wss' || p === 'auth' || p === 'oauth' ||
@@ -1972,53 +1986,58 @@ class SubdomainScanner {
         p === 'pay' || p === 'payment' || p === 'payments' || p === 'billing' || p.endsWith('-prod') || p.startsWith('prod-');
     };
 
-    const priorityPrefixes = [
-      'www.', 'api.', 'apis.', 'api-', 'gateway.', 'apigw.', 'backend.', 'graphql.', 'gql.', 'rest.', 'rpc.', 'grpc.', 'ws.', 'wss.',
-      'app.', 'portal.', 'admin.', 'auth.', 'oauth.', 'oauth2.', 'login.', 'sso.', 'identity.', 'accounts.', 'account.',
-      'webhook.', 'webhooks.', 'mcp.', 'ai.', 'copilot.', 'gemini.', 'llm.', 'svc.', 'services.', 'erp.', 'crm.',
-      'pay.', 'payment.', 'payments.', 'billing.', 'checkout.', 'v1.', 'v2.', 'v3.', 'v4.',
-      'business.', 'teach.', 'support.', 'status.', 'about.',
-      'drive.', 'docs.', 'sheets.', 'slides.', 'play.', 'maps.', 'workspace.', 'developers.', 'developer.',
-      'photos.', 'translate.', 'calendar.', 'meet.', 'chat.', 'classroom.', 'scholar.',
-      'finance.', 'news.', 'azure.', 'office.', 'teams.', 'onedrive.', 'outlook.', 'bing.', 'xbox.',
-      'investors.', 'media.', 'mobile.', 'connect.', 'courses.', 'careers.',
-      'cloud.', 'stage.', 'staging.', 'dev.', 'qa.', 'uat.', 'sandbox.', 'beta.', 'secure.', 'mail.', 'm.'
-    ];
-    const candidates = Array.from(candidateSet)
-      .filter((h) => h && !h.includes('*') && (!options.apexVerified || h !== apexDomain) && (!hasLargeVerifiedCache || !previouslyVerifiedLive.has(h)))
-      .sort((a, b) => {
-        if (a === apexDomain) return -1;
-        if (b === apexDomain) return 1;
-        // Prioritize previously confirmed LIVE subdomains so they are validated at t=0 within 1-2 seconds
-        const aLive = previouslyVerifiedLive.has(a) ? 0 : 1;
-        const bLive = previouslyVerifiedLive.has(b) ? 0 : 1;
-        if (aLive !== bLive) return aLive - bLive;
-
-        // Next prioritize API & gateway subdomains so not a single API subdomain is ever truncated or timed out
-        const aApi = isApiLikeHost(a) ? 0 : 1;
-        const bApi = isApiLikeHost(b) ? 0 : 1;
-        if (aApi !== bApi) return aApi - bApi;
-
-        const aPri = priorityPrefixes.some(p => a.startsWith(p)) ? 0 : 1;
-        const bPri = priorityPrefixes.some(p => b.startsWith(p)) ? 0 : 1;
-        if (aPri !== bPri) return aPri - bPri;
-        return a.localeCompare(b);
-      })
-      .slice(0, candidateLimit);
+    const priorityLabelSet = new Set([
+      'www', 'api', 'apis', 'gateway', 'apigw', 'backend', 'graphql', 'gql', 'rest', 'rpc', 'grpc', 'ws', 'wss',
+      'app', 'portal', 'admin', 'auth', 'oauth', 'oauth2', 'login', 'sso', 'identity', 'accounts', 'account',
+      'webhook', 'webhooks', 'mcp', 'ai', 'copilot', 'gemini', 'llm', 'svc', 'services', 'erp', 'crm',
+      'pay', 'payment', 'payments', 'billing', 'checkout', 'v1', 'v2', 'v3', 'v4',
+      'business', 'teach', 'support', 'status', 'about',
+      'drive', 'docs', 'sheets', 'slides', 'play', 'maps', 'workspace', 'developers', 'developer',
+      'photos', 'translate', 'calendar', 'meet', 'chat', 'classroom', 'scholar',
+      'finance', 'news', 'azure', 'office', 'teams', 'onedrive', 'outlook', 'bing', 'xbox',
+      'investors', 'media', 'mobile', 'connect', 'courses', 'careers',
+      'cloud', 'stage', 'staging', 'dev', 'qa', 'uat', 'sandbox', 'beta', 'secure', 'mail', 'm'
+    ]);
+    // Precompute O(N) sort keys to eliminate millions of regex/startsWith/localeCompare calls on 170k+ candidate sets
+    const scoredCandidates = [];
+    for (const h of candidateSet) {
+      if (!h || h.includes('*')) continue;
+      if (options.apexVerified && h === apexDomain) continue;
+      if (hasLargeVerifiedCache && previouslyVerifiedLive.has(h)) continue;
+      let rank = 0;
+      if (h === apexDomain) {
+        rank = -1000;
+      } else {
+        const dotIdx = h.indexOf('.');
+        const firstLabel = (dotIdx === -1 ? h : h.slice(0, dotIdx)).toLowerCase();
+        const dots = h.split('.').length;
+        if (previouslyVerifiedLive.has(h)) rank += 0;
+        else if (isApiLikeHost(h)) rank += 100;
+        else if (priorityLabelSet.has(firstLabel) || firstLabel.startsWith('api-')) rank += 200;
+        else rank += 300;
+        rank += dots * 10 + (/^\d+[-_.]/.test(firstLabel) ? 40 : 0);
+      }
+      scoredCandidates.push({ h, rank });
+    }
+    scoredCandidates.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : (a.h < b.h ? -1 : a.h > b.h ? 1 : 0)));
+    const candidates = scoredCandidates.slice(0, candidateLimit).map((x) => x.h);
 
     const startTime = Date.now();
     let index = 0;
-    // Calibrated DNS timeout (600-1200ms) with cross-resolver retry so live subdomains never get falsely marked historical
-    const candidateTimeout = Math.min(1200, Math.max(600, profile.candidateTimeout || 900));
-    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? (isServerlessEnv ? 16000 : 40000) : (useDoH ? 12000 : 16000));
+    // Calibrated DNS timeout (450-900ms) with high-throughput UDP worker pool so full mega-domain sets verify rapidly
+    const candidateTimeout = isUltraMegaDomain && !useDoH
+      ? Math.min(550, Math.max(420, profile.candidateTimeout || 500))
+      : Math.min(900, Math.max(500, profile.candidateTimeout || 700));
+    const effectiveTotalTimeoutMs = Math.min(totalTimeoutMs, isMegaDomain ? (effectiveServerless ? 8500 : 11500) : (useDoH ? 8500 : 10000));
     const timedOutCandidates = [];
 
     async function worker() {
       while (index < candidates.length) {
         if (Date.now() - startTime > effectiveTotalTimeoutMs) break;
-        const host = candidates[index++];
+        const myIdx = index++;
+        const host = candidates[myIdx];
         if (!host) continue;
-        const res = await SubdomainScanner.resolveHostMultiTier(host, candidateTimeout, true);
+        const res = await SubdomainScanner.resolveHostMultiTier(host, candidateTimeout, true, 0, isUltraMegaDomain && myIdx >= 3000);
         if (res.isLive) {
           verified.add(host);
         } else if (res.isNxDomain) {
@@ -2065,7 +2084,7 @@ class SubdomainScanner {
 
     const sortedSubdomains = Array.from(verified)
       .filter((h) => h !== apexDomain)
-      .sort((a, b) => a.localeCompare(b));
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
     return verified.has(apexDomain) ? [apexDomain, ...sortedSubdomains] : sortedSubdomains;
   }
@@ -2147,7 +2166,8 @@ class SubdomainScanner {
             const c = this.canonicalize(item);
             if (c && (c === apex || c.endsWith('.' + apex))) candidateSet.add(c);
           }
-        }
+        },
+        profile.isServerless
       ).then((list) => {
         for (const item of list) {
           const c = this.canonicalize(item);
@@ -2270,8 +2290,8 @@ class SubdomainScanner {
         for (const item of fromCode) candidateSet.add(item);
       }
 
-      // Wait for fast passive + active streams first; only let slow CT stragglers extend the pre-validation phase
-      // when fewer than 5,000 candidates have arrived (still letting stragglers resolve in the background)
+      // Never block 7-8s on slow passive HTTP APIs before starting DNS verification; let them keep
+      // streaming into candidateSet in parallel while validateCandidates runs!
       const pFastHarvest = Promise.allSettled([
         pChaos,
         pAlienVault,
@@ -2286,13 +2306,15 @@ class SubdomainScanner {
         pWayback
       ]);
       const pAllPassive = Promise.allSettled([pFastHarvest, pSubdomainCenter, pCrtSh]);
+      const fastCapMs = profile.isServerless ? 3800 : 4800;
       await Promise.race([
         pFastHarvest,
-        pChaos.then(() => (candidateSet.size >= 5000 ? new Promise((r) => setTimeout(r, 4000)) : pFastHarvest))
+        new Promise((resolve) => setTimeout(resolve, fastCapMs)),
+        pChaos.then(() => (candidateSet.size >= 5000 ? new Promise((r) => setTimeout(r, 800)) : pFastHarvest))
       ]);
       const slowWaitMs = candidateSet.size >= 5000
-        ? (profile.isServerless ? 4000 : 18000)
-        : (profile.isServerless ? 10000 : 20000);
+        ? (profile.isServerless ? 700 : 1100)
+        : (profile.isServerless ? 3200 : 4500);
       await Promise.race([
         pAllPassive,
         new Promise((resolve) => setTimeout(resolve, slowWaitMs))
@@ -2304,7 +2326,7 @@ class SubdomainScanner {
       // Drain any slow passive vector that completed while DNS validation was running
       await Promise.race([
         pAllPassive,
-        new Promise((resolve) => setTimeout(resolve, profile.isServerless ? 400 : 2500))
+        new Promise((resolve) => setTimeout(resolve, profile.isServerless ? 450 : 850))
       ]);
 
       // Guaranteed inclusion of cryptographically certified TLS SAN subdomains
@@ -2323,7 +2345,7 @@ class SubdomainScanner {
 
       const historicalList = Array.from(candidateSet)
         .filter((h) => h && !liveSet.has(h))
-        .sort((a, b) => a.localeCompare(b));
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       const historicalSet = new Set(historicalList);
       const allSet = new Set([...liveSet, ...historicalSet]);
 
@@ -2334,7 +2356,7 @@ class SubdomainScanner {
 
       const liveList = Array.from(liveSet)
         .filter(Boolean)
-        .sort((a, b) => a === apex ? -1 : b === apex ? 1 : a.localeCompare(b));
+        .sort((a, b) => a === apex ? -1 : b === apex ? 1 : (a < b ? -1 : a > b ? 1 : 0));
 
       // Combined array: Verified Live subdomains first, followed by Historical/Archival subdomains
       const finalSorted = [...liveList, ...historicalList];
